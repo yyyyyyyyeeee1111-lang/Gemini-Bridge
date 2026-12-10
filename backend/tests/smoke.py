@@ -13,6 +13,8 @@ import socket
 import struct
 import subprocess
 import sys
+
+from gemini_bridge.install_host import HOST
 import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -143,7 +145,7 @@ async def smoke(folder, mode, record):
     cli("init")
     cli("add", project, "--name", "demo", "--tasks-file", task_file)
     cli("install-host", "--chrome-id", "a" * 32)
-    manifests = list(home.rglob("com.geminibridge.host.json"))
+    manifests = list(home.rglob(f"{HOST}.json"))
     assert len(manifests) == 5
     for path in manifests:
         parsed = json.loads(path.read_text())

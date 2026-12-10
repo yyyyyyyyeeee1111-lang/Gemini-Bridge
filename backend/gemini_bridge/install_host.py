@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .settings import write_json
 
-HOST = "com.geminibridge.host"
+HOST = "com.geminibridge.gby"
 FIREFOX_ID = "gemini-bridge@geminibridge.local"
 CHROMIUM = {
     "chrome": ("google-chrome", "Google/Chrome"),

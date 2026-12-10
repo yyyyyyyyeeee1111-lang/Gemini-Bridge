@@ -1,7 +1,7 @@
 // 跨浏览器 Native Messaging v1 + 独立桌面伴侣同进程桥接客户端
 // 兼容 Firefox browser.*、Chrome / Edge / Brave chrome.* 以及 pywebview 桌面伴侣
 
-export const HOST = "com.geminibridge.host";
+export const HOST = "com.geminibridge.gby";
 
 export function isDesktopApp() {
   try {
