@@ -235,12 +235,17 @@
 
 连接首次登记会话后，每次 MCP 工具调用（含审批查询和取消）都须将编号原样传入 `session_id`。后端兼容旧参数 `session_token`；两者同时提供时优先使用 `session_id`。凭证须属于当前已认证连接。缺少或无效时，本次工具不执行，用户可点「填入凭证」并发送，再由模型重试。尚未登记任何会话的连接仍可省略凭证。
 
-宿主声明 `capabilities.sessionModes` 后，`dashboard.get` 会返回当前连接已登记的 `chatSessions`（`[{ cid, path, mode, revision }]`，不含凭证），本机界面可通过 `session.mode`（`{ "v": 1, "op": "session.mode", "cid", "path", "mode" }`）为指定会话设置收紧模式：
+宿主声明 `capabilities.sessionModes` 后，`dashboard.get` 会返回当前连接已登记的 `chatSessions`（`[{ cid, path, mode, project, revision }]`，不含凭证），本机界面可通过 `session.mode`（`{ "v": 1, "op": "session.mode", "cid", "path", "mode" }`）为指定会话设置收紧模式：
 - `inherit`（默认）：完全沿用 `(cid, project)` 项目权限；
 - `readonly`：仅放行只读操作（`read`），写/删/推送/命令/电源/非只读插件直接拒绝；
 - `ask`：将项目策略中的非只读 `allow` 降级为 `ask`，保持项目明确 `deny` 不提权；
 - `disabled`：暂停本会话全部本机工具（仅保留审批查询/取消）。
 修改会话模式会递增会话 `revision`，并自动失效该会话名下待审批请求，不影响同一连接的其他并发会话。
+
+宿主声明 `capabilities.sessionProjects` 后，本机界面可通过 `session.project`（`{ "v": 1, "op": "session.project", "cid", "path", "project" }`，`project` 为已登记工作区 ID 或 `null` 表示继承全局默认）为单个聊天会话独立绑定工作区：
+- 仅影响当前会话，不改变全局默认工作区，也不影响其他标签页/聊天会话；
+- 当该会话的 MCP 工具调用省略 `project` 参数或使用相对路径（如 `file_access_scope`、`read_file`、`write_file`、`list_directory`、`read_lines`、`run_command`、`git_read` 等）时，后端优先解析该会话绑定的工作区，显式传入的 `project` 参数或绝对路径仍按显式目标执行；
+- 修改绑定工作区会递增会话 `revision` 并使该会话名下的待审批请求失效；移除工作区时自动清空绑定该工作区的会话记录并回退全局默认。
 
 ### 2.10 中途插话与本机脚本回执
 

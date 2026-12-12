@@ -1,4 +1,5 @@
 """Validate a local path in the service and reveal it from the desktop native host."""
+import ctypes
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -6,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import uuid
 
 from .i18n import t
 
@@ -90,9 +92,193 @@ def resolve_target(value, project_id, projects, *, account_access=False, directo
 
 def desktop_available():
     if sys.platform == "win32":
-        return (Path(os.environ["SystemRoot"]) / "explorer.exe").is_file()
+        return (Path(os.environ.get("SystemRoot", "")) / "explorer.exe").is_file()
     return (sys.platform.startswith("linux") and bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
             and bool(shutil.which("gdbus") or shutil.which("xdg-open")))
+
+
+def picker_available():
+    if sys.platform == "win32":
+        return desktop_available()
+    return (sys.platform.startswith("linux") and bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
+            and bool(shutil.which("kdialog") or shutil.which("zenity")))
+
+
+def _pick_directory_windows(initial_path=None, *, title=None, directory=None):
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def _guid(value):
+        return _GUID.from_buffer_copy(uuid.UUID(value).bytes_le)
+
+    def _method(obj_ptr, index, restype, *argtypes):
+        vtable = ctypes.cast(obj_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+
+    ole32 = ctypes.WinDLL("ole32")
+    shell32 = ctypes.WinDLL("shell32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+
+    clsid_file_open_dialog = _guid("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}")
+    iid_file_open_dialog = _guid("{D57C7288-D4AD-4768-BE02-9D969532D960}")
+    iid_shell_item = _guid("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+    coinit_sta = 0x2 | 0x4
+    clsctx_inproc = 0x1
+    fos_pick_folders = 0x20
+    fos_force_filesystem = 0x40
+    fos_path_must_exist = 0x800
+    sigdn_filesyspath = 0x80058000
+    hr_cancelled = 0x800704C7
+
+    hr_init = ole32.CoInitializeEx(None, coinit_sta)
+    should_uninit = hr_init in (0, 1)
+    dialog = ctypes.c_void_p()
+    result_item = ctypes.c_void_p()
+    init_item = ctypes.c_void_p()
+    psz_path = ctypes.c_void_p()
+    try:
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid_file_open_dialog), None, clsctx_inproc,
+            ctypes.byref(iid_file_open_dialog), ctypes.byref(dialog),
+        )
+        if hr < 0 or not dialog.value:
+            raise RevealError("unavailable", t("workspace.picker_failed", directory=directory))
+
+        options = ctypes.c_uint32(0)
+        _method(dialog, 10, ctypes.c_long, ctypes.POINTER(ctypes.c_uint32))(dialog, ctypes.byref(options))
+        hr = _method(dialog, 9, ctypes.c_long, ctypes.c_uint32)(
+            dialog, options.value | fos_pick_folders | fos_force_filesystem | fos_path_must_exist,
+        )
+        if hr < 0:
+            raise RevealError("unavailable", t("workspace.picker_failed", directory=directory))
+
+        if title:
+            _method(dialog, 17, ctypes.c_long, ctypes.c_wchar_p)(dialog, str(title))
+
+        if initial_path:
+            candidate = Path(initial_path)
+            start_dir = candidate if candidate.is_dir() else (candidate.parent if candidate.parent.is_dir() else None)
+            if start_dir is not None:
+                hr_item = shell32.SHCreateItemFromParsingName(
+                    str(start_dir), None, ctypes.byref(iid_shell_item), ctypes.byref(init_item),
+                )
+                if hr_item >= 0 and init_item.value:
+                    _method(dialog, 12, ctypes.c_long, ctypes.c_void_p)(dialog, init_item)
+
+        hr_show = _method(dialog, 3, ctypes.c_long, ctypes.c_void_p)(dialog, None)
+        if (hr_show & 0xFFFFFFFF) == hr_cancelled:
+            return None
+        if hr_show < 0:
+            raise RevealError("unavailable", t("workspace.picker_failed", directory=directory))
+
+        hr_res = _method(dialog, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(dialog, ctypes.byref(result_item))
+        if hr_res < 0 or not result_item.value:
+            raise RevealError("unavailable", t("workspace.picker_failed", directory=directory))
+
+        hr_name = _method(result_item, 5, ctypes.c_long, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))(
+            result_item, sigdn_filesyspath, ctypes.byref(psz_path),
+        )
+        if hr_name < 0 or not psz_path.value:
+            raise RevealError("unavailable", t("workspace.picker_failed", directory=directory))
+        selected = ctypes.wstring_at(psz_path.value).strip()
+        return str(Path(selected)) if selected else None
+    except RevealError:
+        raise
+    except OSError as exc:
+        raise RevealError("unavailable", t("workspace.picker_failed", directory=directory)) from exc
+    finally:
+        if psz_path.value:
+            ole32.CoTaskMemFree(psz_path)
+        for ptr in (result_item, init_item, dialog):
+            if ptr.value:
+                _method(ptr, 2, ctypes.c_ulong)(ptr)
+        if should_uninit:
+            ole32.CoUninitialize()
+
+
+def _pick_directory_linux(initial_path=None, *, title=None, directory=None):
+    kdialog = shutil.which("kdialog")
+    zenity = shutil.which("zenity")
+    desktop = os.getenv("XDG_CURRENT_DESKTOP", "").lower()
+    prefer_kde = "kde" in desktop or "plasma" in desktop
+    candidates = (("kdialog", kdialog), ("zenity", zenity)) if prefer_kde else (("zenity", zenity), ("kdialog", kdialog))
+    tool = next(((name, binary) for name, binary in candidates if binary), None)
+    if tool is None:
+        raise RevealError("unavailable", t("workspace.picker_unavailable", directory=directory))
+
+    start_dir = None
+    if initial_path:
+        candidate = Path(initial_path)
+        if candidate.is_dir():
+            start_dir = str(candidate)
+        elif candidate.parent.is_dir():
+            start_dir = str(candidate.parent)
+    if not start_dir:
+        start_dir = str(Path.home())
+
+    tool_name, binary = tool
+    if tool_name == "kdialog":
+        argv = [binary, "--getexistingdirectory", start_dir]
+        if title:
+            argv += ["--title", str(title)]
+    else:
+        argv = [binary, "--file-selection", "--directory", f"--filename={start_dir.rstrip('/')}/"]
+        if title:
+            argv.append(f"--title={title}")
+
+    try:
+        result = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RevealError("unavailable", t("workspace.picker_failed", directory=directory)) from exc
+
+    if result.returncode == 0:
+        selected = result.stdout.strip()
+        return str(Path(selected)) if selected else None
+    if result.returncode == 1:
+        return None
+    raise RevealError("unavailable", t("workspace.picker_failed", directory=directory))
+
+
+def pick_directory(initial_path=None, *, directory=None):
+    if not picker_available():
+        raise RevealError("unavailable", t("workspace.picker_unavailable", directory=directory))
+    if initial_path is not None:
+        if not isinstance(initial_path, str) or "\0" in initial_path or len(initial_path) > 4096:
+            raise RevealError("invalid_path", t("workspace.absolute_path", directory=directory))
+        initial_path = initial_path.strip() or None
+    title = t("workspace.picker_title", directory=directory)
+    if sys.platform == "win32":
+        selected = _pick_directory_windows(initial_path, title=title, directory=directory)
+    else:
+        selected = _pick_directory_linux(initial_path, title=title, directory=directory)
+    return {"path": selected, "cancelled": selected is None}
 
 
 def reveal_windows(path, kind, *, directory=None):

@@ -66,6 +66,24 @@ else
     ln -s -- "$venv/bin/gemini-bridge" "$command_path"
 fi
 "$command_path" init
+default_chrome_id="$("$venv/bin/python" - "$repo/extension/manifest.chromium.json" <<'PY'
+import base64, hashlib, json, sys
+fallback = "emacdnjklablpggjeffmmnmjpfdjieal"
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    key = (data.get("key") or "").strip()
+    if key:
+        digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
+        print("".join(chr(ord("a") + int(c, 16)) for c in digest))
+    else:
+        print(fallback)
+except Exception:
+    print(fallback)
+PY
+)"
+if [[ -n "$default_chrome_id" ]]; then
+    host_args+=(--chrome-id "$default_chrome_id")
+fi
 "$command_path" "${host_args[@]}"
 printf 'Installed %s\n' "$command_path"
 if [[ ":$PATH:" != *":$bin_dir:"* ]]; then

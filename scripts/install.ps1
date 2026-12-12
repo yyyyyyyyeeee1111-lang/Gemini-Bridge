@@ -1,26 +1,73 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([string[]]$ChromeId = @(), [switch]$Web, [switch]$Desktop, [switch]$Shortcut, [string]$PythonExe = '')
 $ErrorActionPreference = 'Stop'
 function Run([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
 }
+function Test-PythonVersionRange([string]$ExePath, [bool]$RequireUnder314 = $false) {
+    if ([string]::IsNullOrWhiteSpace($ExePath) -or !(Test-Path $ExePath)) { return $false }
+    if ($ExePath -match '\\WindowsApps\\python(\d+(\.\d+)?)?\.exe$') { return $false }
+    $expr = if ($RequireUnder314) {
+        'import sys; sys.exit(0 if (3, 11) <= sys.version_info < (3, 14) else 1)'
+    } else {
+        'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
+    }
+    try {
+        & $ExePath -c $expr 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
 function Select-PythonCommand([string]$Preferred) {
     if ($Preferred) { return @{ Exe = $Preferred; Args = @() } }
+    $candidates = New-Object System.Collections.Generic.List[string]
     if (Get-Command py -ErrorAction SilentlyContinue) {
         # 校验 py --list-paths 中解释器路径真实存在，跳过已卸载残留条目
         $lines = & py --list-paths 2>$null
         foreach ($line in $lines) {
             if ($line -match '^\s*-V:([^\s]+)\s+\*?\s*(.+?\.exe)\s*$') {
                 $exe = $Matches[2].Trim()
-                if (Test-Path $exe) {
-                    return @{ Exe = $exe; Args = @() }
+                if ((Test-Path $exe) -and ($exe -notin $candidates)) {
+                    [void]$candidates.Add($exe)
                 }
             }
         }
-        return @{ Exe = 'py'; Args = @('-3') }
     }
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyCmd -and $pyCmd.Source -and ($pyCmd.Source -notin $candidates)) {
+        [void]$candidates.Add($pyCmd.Source)
+    }
+    foreach ($exe in $candidates) {
+        if (Test-PythonVersionRange $exe $true) { return @{ Exe = $exe; Args = @() } }
+    }
+    foreach ($exe in $candidates) {
+        if (Test-PythonVersionRange $exe $false) { return @{ Exe = $exe; Args = @() } }
+    }
+    if (Get-Command py -ErrorAction SilentlyContinue) { return @{ Exe = 'py'; Args = @('-3') } }
     return @{ Exe = 'python'; Args = @() }
+}
+function Get-DefaultChromeExtensionId([string]$RepoRoot) {
+    $fallback = 'emacdnjklablpggjeffmmnmjpfdjieal'
+    $manifestPath = Join-Path $RepoRoot 'extension\manifest.chromium.json'
+    if (!(Test-Path $manifestPath)) { return $fallback }
+    try {
+        $json = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([string]::IsNullOrWhiteSpace([string]$json.key)) { return $fallback }
+        $der = [Convert]::FromBase64String([string]$json.key)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = $sha.ComputeHash($der) } finally { $sha.Dispose() }
+        $sb = New-Object System.Text.StringBuilder 32
+        for ($i = 0; $i -lt 16; $i++) {
+            $b = $hash[$i]
+            [void]$sb.Append([char]([int][char]'a' + (($b -shr 4) -band 0x0F)))
+            [void]$sb.Append([char]([int][char]'a' + ($b -band 0x0F)))
+        }
+        return $sb.ToString()
+    } catch {
+        return $fallback
+    }
 }
 $repo = Split-Path $PSScriptRoot
 $install = if ($env:GEMINI_BRIDGE_INSTALL_DIR) { $env:GEMINI_BRIDGE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'GeminiBridge\install' }
@@ -40,7 +87,8 @@ if ($Desktop) {
     $pkgRoot = (& $python -c "import gemini_bridge, pathlib; print(pathlib.Path(gemini_bridge.__file__).parent)").Trim()
     $uiDest = Join-Path $pkgRoot 'ui_assets'
     New-Item -ItemType Directory -Force (Join-Path $uiDest 'icons') | Out-Null
-    foreach ($rel in @('api.js','client.js','index.html','panel.js','renderers.js','style.css','icons\icon.svg','icons\icon.ico','icons\icon-16.png','icons\icon-32.png','icons\icon-48.png','icons\icon-128.png','icons\icon-256.png')) {
+    New-Item -ItemType Directory -Force (Join-Path $uiDest 'locales') | Out-Null
+    foreach ($rel in @('api.js','client.js','i18n.js','index.html','panel.js','renderers.js','style.css','locales\en.js','locales\zh-CN.js','icons\icon.svg','icons\icon.ico','icons\icon-16.png','icons\icon-32.png','icons\icon-48.png','icons\icon-128.png','icons\icon-256.png')) {
         $src = Join-Path (Join-Path $repo 'extension\src') $rel
         if (Test-Path $src) {
             Copy-Item $src (Join-Path $uiDest $rel) -Force
@@ -57,7 +105,14 @@ if ($Web -and !$env:GEMINI_BRIDGE_WEB_BROWSER_BIN) { Run $python @('-m','playwri
 $bridge = Join-Path $bin 'gemini-bridge.exe'
 Run $bridge @('init')
 $arguments = @('install-host')
-foreach ($id in ($ChromeId -split ',' | Where-Object { $_ })) { $arguments += @('--chrome-id', $id) }
+$allChromeIds = New-Object System.Collections.Generic.List[string]
+$defaultChromeId = Get-DefaultChromeExtensionId $repo
+if ($defaultChromeId) { [void]$allChromeIds.Add($defaultChromeId) }
+foreach ($id in ($ChromeId -split ',' | Where-Object { $_ })) {
+    $trimmed = $id.Trim()
+    if ($trimmed -and ($trimmed -notin $allChromeIds)) { [void]$allChromeIds.Add($trimmed) }
+}
+foreach ($id in $allChromeIds) { $arguments += @('--chrome-id', $id) }
 Run $bridge $arguments
 $cliDir = Join-Path $install 'bin'
 New-Item -ItemType Directory -Force $cliDir | Out-Null

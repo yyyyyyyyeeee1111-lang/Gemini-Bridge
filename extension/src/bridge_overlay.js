@@ -1371,6 +1371,7 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
 
 .gb-switch-info { min-width: 0; }
 .gb-switch-title { font-size: 12.5px; font-weight: 540; color: var(--ink); }
+.gb-switch-detail { margin-top: 4px; font-size: 11.5px; line-height: 1.45; color: var(--ink-muted); overflow-wrap: anywhere; }
 
 .gb-risk-tip {
   padding: 10px 12px;
@@ -1618,6 +1619,40 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   font-size: 11.5px;
   font-weight: 560;
   color: var(--ink-sec);
+}
+.gb-ws-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.gb-ws-path-row .gb-ws-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.gb-ws-browse-btn {
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font: 500 12px/1 var(--sans);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.gb-ws-browse-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: color-mix(in srgb, var(--cobalt) 48%, var(--border-strong));
+  color: var(--cobalt-hi);
+}
+.gb-ws-browse-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .gb-ws-input {
   width: 100%;
@@ -3296,7 +3331,7 @@ function normalizePolicy(raw, connectionId, project, installedPlugins = [], with
 }
 
 // 审批模式：读取放行，其余均需确认
-// 完全放开（自动放行）：全部核心、命令行、任务与已装插件权限均 allow（并同步联动自动跳过网页自带确认小卡）
+// 完全放开（自动放行）：全部核心、命令行、任务与已装插件权限均 allow（与网页确认自动跳过开关独立管控）
 function buildPresetPolicy(mode, connectionId, project, installedPlugins = [], withCommand = false) {
   const val = mode === "auto" ? "allow" : "ask";
   const tasks = {};
@@ -3642,7 +3677,13 @@ function normalizeConnectorName(value) {
 
 function isSkillFooterText(text) {
   const s = String(text ?? "").trim().toLowerCase();
-  return /^查看所有\s*skill/.test(s) || /^view all\s*skills?/.test(s) || /^see all\s*skills?/.test(s);
+  return (
+    /^查看所有\s*skill/.test(s) ||
+    /^view all\s*skills?/.test(s) ||
+    /^see all\s*skills?/.test(s) ||
+    /^(?:skills?|技能)$/.test(s) ||
+    /^(?:skills?|技能)[\s\u00a0]+(?:可重复使用的指令|reusable\s+instructions)/.test(s)
+  );
 }
 
 function isAppFooterText(text) {
@@ -3670,6 +3711,14 @@ export function parseMentionMenuItem(elNode) {
   const rawText = rawInner || aria;
   if (!rawText) return null;
 
+  // 导航型条目（链接 / 设置 / 技能管理）一律标记为页脚导航，绝不能当成可点击的连接器候选；
+  // 独立保留 isNavLink 而不混入 isSkillFooter，避免列表底部的 <a> 链接破坏 skillFooterIdx 分区锚点。
+  const isNavLink = Boolean(
+    elNode.closest?.("a[href]") ||
+      elNode.querySelector?.("a[href]") ||
+      elNode.getAttribute?.("href") ||
+      elNode.getAttribute?.("role") === "link"
+  );
   const isSkillFooter = isSkillFooterText(rawText) || isSkillFooterText(aria);
   const isAppFooter = isAppFooterText(rawText) || isAppFooterText(aria);
 
@@ -3697,7 +3746,8 @@ export function parseMentionMenuItem(elNode) {
     rawText,
     isSkillFooter,
     isAppFooter,
-    isFooterNav: isSkillFooter || isAppFooter,
+    isNavLink,
+    isFooterNav: isSkillFooter || isAppFooter || isNavLink,
   };
 }
 
@@ -4351,7 +4401,18 @@ function dispatchSafeClick(elNode) {
       elNode.dispatchEvent(new globalThis.MouseEvent("mouseup", opts));
     }
   } catch {}
-  elNode.click();
+  // 兜底：若点击目标是带 href 的跳转链接，阻止触发页面导航
+  const ownerDoc = elNode.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const guard = (ev) => {
+    const a = ev?.target?.closest?.("a[href]") || (elNode.matches?.("a[href]") ? elNode : null);
+    if (a) ev.preventDefault?.();
+  };
+  ownerDoc?.addEventListener?.("click", guard, true);
+  try {
+    elNode.click();
+  } finally {
+    ownerDoc?.removeEventListener?.("click", guard, true);
+  }
 }
 
 function dismissFloatingMenus(doc) {
@@ -4635,6 +4696,8 @@ export async function activateGeminiConnector({
     ? extractConnectorMenuCandidates(doc)
     : { all: [], apps: [], customApps: [], skills: [] };
   let inserted = { method: "reused", insertedText: "" };
+  let typedFilterOnReusedAt = "";
+  let preExistingNodes = null;
   let stashedDraft = "";
   const rootEl = doc.documentElement;
   let suppressedOverlay = false;
@@ -4646,7 +4709,38 @@ export async function activateGeminiConnector({
       stashedDraft = "";
       return;
     }
-    if (inserted.insertedText) revertAtTrigger(editor, doc, inserted.insertedText);
+    if (inserted.insertedText) {
+      revertAtTrigger(editor, doc, inserted.insertedText);
+      return;
+    }
+    if (typedFilterOnReusedAt) {
+      const targetPrefix = "@" + typedFilterOnReusedAt;
+      const cur = getEditorPlainText(editor);
+      if (cur.startsWith(targetPrefix)) {
+        if (typeof doc.execCommand === "function") {
+          try {
+            moveCaretToStart(editor, doc, targetPrefix.length);
+            for (let i = 0; i < typedFilterOnReusedAt.length; i++) {
+              doc.execCommand("delete", false);
+            }
+          } catch {}
+        }
+        const afterExec = getEditorPlainText(editor);
+        if (afterExec.startsWith(targetPrefix)) {
+          const block = findFirstEditableBlock(editor) || editor;
+          const firstNode = block?.firstChild;
+          if (firstNode && firstNode.nodeType === 3) {
+            const val = String(firstNode.nodeValue || "");
+            if (val.startsWith(targetPrefix)) {
+              firstNode.nodeValue = "@" + val.slice(targetPrefix.length);
+              const inp = makeInputEvent("input", "deleteContentBackward", null);
+              if (inp) editor.dispatchEvent(inp);
+            }
+          }
+        }
+      }
+      typedFilterOnReusedAt = "";
+    }
   };
 
   try {
@@ -4659,7 +4753,7 @@ export async function activateGeminiConnector({
       }
 
       // 记录插入 '@' 前页面上已存在的常驻 menuitem/option（如上传文件/云端硬盘项），轮询时严格排除
-      const preExistingNodes = new Set(
+      preExistingNodes = new Set(
         [...doc.querySelectorAll('[role="menuitem"], [role="option"]')].filter(isElementVisibleForMention)
       );
 
@@ -4716,12 +4810,43 @@ export async function activateGeminiConnector({
     let matched = null;
     let autoDetected = false;
 
+    const findWanted = (m) =>
+      m.apps.find((it) => it.name.toLowerCase() === wantedLower) ||
+      m.all.find((it) => it.name.toLowerCase() === wantedLower) ||
+      m.customApps.find((it) => it.name.toLowerCase().includes(wantedLower)) ||
+      null;
+
     if (wantedLower) {
-      matched =
-        menu.apps.find((it) => it.name.toLowerCase() === wantedLower) ||
-        menu.all.find((it) => it.name.toLowerCase() === wantedLower) ||
-        menu.customApps.find((it) => it.name.toLowerCase().includes(wantedLower)) ||
-        null;
+      matched = findWanted(menu);
+      // 未过滤的 @ 菜单常折叠自定义连接器：在 @ 后键入目标名称让 Gemini 过滤出对应候选
+      if (
+        !matched &&
+        editor.tagName !== "TEXTAREA" &&
+        editor.tagName !== "INPUT" &&
+        typeof doc.execCommand === "function"
+      ) {
+        try {
+          moveCaretToStart(editor, doc, 1);
+          if (doc.execCommand("insertText", false, wanted)) {
+            if (inserted.insertedText) {
+              inserted = {
+                ...inserted,
+                insertedText: "@" + wanted + inserted.insertedText.slice(1),
+              };
+            } else {
+              typedFilterOnReusedAt = wanted;
+            }
+            const filterDeadline = Date.now() + Math.min(Math.max(timeoutMs, 400), 1800);
+            const extractOpts = preExistingNodes ? { excludeNodes: preExistingNodes } : undefined;
+            while (Date.now() <= filterDeadline) {
+              await new Promise((r) => setTimeout(r, pollMs));
+              menu = extractConnectorMenuCandidates(doc, extractOpts);
+              matched = findWanted(menu);
+              if (matched) break;
+            }
+          }
+        } catch {}
+      }
     }
 
     if (!matched) {
@@ -5053,6 +5178,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     noteSubmitting: false,
     cancellingNoteIds: new Set(),
     sessionModeSaving: false,
+    sessionProjectSaving: false,
+    lastSyncedSessionKey: "",
+    lastSyncedSessionProject: null,
+    pendingSessionProject: null,
+    pendingSessionProjectPath: "",
     lastAnimatedDrawerTab: null,
 
     // 风险勾选确认框状态：{ kind: "auto_all" | "skip_web", checked: boolean } | null
@@ -5162,6 +5292,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function setConnectorName(nextName) {
+    const previousName = effectiveConnectorName();
     const raw = normalizeConnectorName(nextName);
     const cleaned = isNonConnectorMenuText(raw) ? "" : raw;
     state.connectorName = cleaned;
@@ -5173,6 +5304,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         localStorage.setItem("gemini_bridge_connector_name", cleaned);
       } catch {}
     }
+    if (effectiveConnectorName() !== previousName) scanWebConsent();
   }
 
   let unsubConnectorStorage = null;
@@ -5706,6 +5838,21 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
     }
     if (!reply?.sessionToken) reply = await transport.chatTicket(cid, key, draftToken);
+    if (
+      state.pendingSessionProject &&
+      state.pendingSessionProjectPath === pathname &&
+      !reply?.project &&
+      state.dashboard?.capabilities?.sessionProjects &&
+      typeof transport.setSessionProject === "function" &&
+      state.dashboard?.projects?.some((p) => p.id === state.pendingSessionProject)
+    ) {
+      const targetProj = state.pendingSessionProject;
+      state.pendingSessionProject = null;
+      state.pendingSessionProjectPath = "";
+      try {
+        await transport.setSessionProject(cid, key, targetProj);
+      } catch {}
+    }
     if (destroyed || location.pathname !== pathname || cid !== state.selectedConnectionId ||
         !editor.isConnected || editor !== findComposerEditor(document, cachedFound?.pill || null)) {
       throw new Error(tr("overlay.errChatOrEditorSwitched"));
@@ -6075,6 +6222,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return Boolean(dash?.capabilities?.workspaceAdd) && typeof transport.addWorkspace === "function";
   }
 
+  function canPickWorkspaceDirectory(dash = state.dashboard) {
+    return Boolean(dash?.capabilities?.workspacePick) && typeof transport.pickWorkspaceDirectory === "function";
+  }
+
   function canRemoveWorkspace(dash = state.dashboard) {
     return Boolean(dash?.capabilities?.workspaceRemove) && typeof transport.removeWorkspace === "function";
   }
@@ -6091,14 +6242,42 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       name: "",
       makeDefault: (dash?.projects?.length ?? 0) === 0,
       submitting: false,
+      picking: false,
       error: "",
     };
     renderAll();
   }
 
+  async function pickWorkspaceDirectory() {
+    const form = state.workspaceAddForm;
+    if (!form || form.submitting || form.picking) return;
+    if (!canPickWorkspaceDirectory(state.dashboard)) return;
+    form.picking = true;
+    form.error = "";
+    renderTop();
+    try {
+      const result = await transport.pickWorkspaceDirectory(String(form.path ?? "").trim());
+      if (destroyed || !state.workspaceAddForm) return;
+      state.workspaceAddForm.picking = false;
+      const picked = typeof result?.path === "string" ? result.path.trim() : "";
+      if (!result?.cancelled && picked) {
+        state.workspaceAddForm.path = picked;
+        state.workspaceAddForm.error = "";
+      }
+      renderTop();
+    } catch (err) {
+      if (destroyed) return;
+      if (state.workspaceAddForm) {
+        state.workspaceAddForm.picking = false;
+        state.workspaceAddForm.error = err?.message || tr("overlay.wsPickFailed");
+        renderTop();
+      }
+    }
+  }
+
   async function submitWorkspaceAdd() {
     const form = state.workspaceAddForm;
-    if (!form || form.submitting) return;
+    if (!form || form.submitting || form.picking) return;
     if (typeof transport.addWorkspace !== "function") {
       form.error = tr("overlay.wsAddUnsupported");
       renderTop();
@@ -6748,6 +6927,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       } else if (isHomeUrlPath(curPath)) {
         state.pendingHomeActivatedAt = 0;
       }
+      syncPolicySelection(true);
       syncConnectorActiveState(false);
       renderBottom(true);
       if (state.drawerTab) renderTop();
@@ -7069,11 +7249,51 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     if (dash.projects.length === 0) {
       state.selectedProjectId = "";
+      state.lastSyncedSessionKey = "";
+      state.lastSyncedSessionProject = null;
       state.policyDraft = null;
       state.policyBaseline = null;
       state.policyRevision = 0;
       state.policyDirty = false;
       return;
+    }
+    const curPath = location.pathname || "/";
+    const curSess = currentChatSession(dash);
+    const sessionKey = `${state.selectedConnectionId}\0${curPath}`;
+    const serverSessionProject =
+      curSess?.project && dash.projects.some((p) => p.id === curSess.project)
+        ? curSess.project
+        : null;
+    const sessionChanged = sessionKey !== state.lastSyncedSessionKey;
+    const serverBindingChanged = serverSessionProject !== state.lastSyncedSessionProject;
+    if (sessionChanged || serverBindingChanged) {
+      state.lastSyncedSessionKey = sessionKey;
+      state.lastSyncedSessionProject = serverSessionProject;
+      if (sessionChanged) {
+        const keepPendingFromHome =
+          Boolean(state.pendingSessionProject) &&
+          isHomeUrlPath(state.pendingSessionProjectPath) &&
+          !isHomeUrlPath(curPath) &&
+          Boolean(pendingHomeTicket);
+        if (!keepPendingFromHome) {
+          state.pendingSessionProject = null;
+          state.pendingSessionProjectPath = "";
+        }
+      }
+      if (serverSessionProject) {
+        state.selectedProjectId = serverSessionProject;
+        state.pendingSessionProject = null;
+        state.pendingSessionProjectPath = "";
+        forceReset = true;
+      } else if (sessionChanged) {
+        if (state.pendingSessionProject && dash.projects.some((p) => p.id === state.pendingSessionProject)) {
+          state.selectedProjectId = state.pendingSessionProject;
+        } else {
+          const def = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
+          state.selectedProjectId = def.id;
+        }
+        forceReset = true;
+      }
     }
     if (!dash.projects.some((p) => p.id === state.selectedProjectId)) {
       const def = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
@@ -7236,6 +7456,51 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  async function submitSessionProject(projectId) {
+    const dash = state.dashboard;
+    const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
+    const curPath = location.pathname || "/";
+    if (
+      !cid ||
+      !dash?.capabilities?.sessionProjects ||
+      typeof transport.setSessionProject !== "function"
+    ) {
+      return;
+    }
+    if (isHomeUrlPath(curPath)) {
+      state.pendingSessionProject = projectId || null;
+      state.pendingSessionProjectPath = curPath;
+      if (homeDraftKey && pendingHomeTicket && pendingHomeTicket.cid === cid) {
+        try {
+          await transport.setSessionProject(cid, homeDraftKey, projectId);
+        } catch {}
+      }
+      return;
+    }
+    const curSess = currentChatSession(dash);
+    if (!curSess) {
+      state.pendingSessionProject = projectId || null;
+      state.pendingSessionProjectPath = curPath;
+      return;
+    }
+    if (curSess.project === projectId || state.sessionProjectSaving) return;
+    state.sessionProjectSaving = true;
+    curSess.project = projectId;
+    state.lastSyncedSessionProject = projectId;
+    renderAll();
+    try {
+      await transport.setSessionProject(cid, curPath, projectId);
+      showToast(tr("overlay.toastSessionProjectSet", { name: projectId }), "ok");
+      await refreshAll(false, true);
+    } catch (error) {
+      showToast(error?.message || tr("overlay.errSessionProjectFailed"), "error");
+      await refreshAll(false, true);
+    } finally {
+      state.sessionProjectSaving = false;
+      renderAll();
+    }
+  }
+
   async function savePolicyObject(policyObj, successLabel) {
     if (!policyObj || !state.selectedProjectId) return false;
     state.policySaveState = "saving";
@@ -7280,13 +7545,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     state.policyDraft = nextPolicy;
     state.policyDirty = JSON.stringify(nextPolicy) !== state.policyBaseline;
     if (dash.enforcement !== "active") {
-      setSkipWebConsent(false);
       renderAll();
       return;
     }
     const ok = await savePolicyObject(nextPolicy, tr("overlay.toastSwitchedApprove"));
     if (ok) {
-      setSkipWebConsent(false);
       renderAll();
     }
   }
@@ -7312,15 +7575,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.policyDraft = nextPolicy;
       state.policyDirty = JSON.stringify(nextPolicy) !== state.policyBaseline;
       if (dash.enforcement !== "active") {
-        // 预览态同步开启自动跳过网页自带小卡片
-        setSkipWebConsent(true);
         renderAll();
         return;
       }
       const ok = await savePolicyObject(nextPolicy);
       if (ok) {
-        // 完全放开保存成功后同步开启自动跳过网页自带小卡片
-        setSkipWebConsent(true);
         renderAll();
       }
     }
@@ -7698,7 +7957,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         class: "gb-risk-msg",
         text: isLocalAll ? tr("overlay.riskPromptLocal") : tr("overlay.riskPromptCloud"),
       }),
-      ...buildSkipWebPolicyBlocks()
+      ...(isLocalAll ? [] : buildSkipWebPolicyBlocks())
     );
 
     const checkbox = document.createElement("input");
@@ -7758,6 +8017,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       })
     );
 
+    const busy = Boolean(formState.submitting || formState.picking);
+
     const pathInput = document.createElement("input");
     pathInput.type = "text";
     pathInput.className = "gb-ws-input";
@@ -7767,7 +8028,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     pathInput.setAttribute("spellcheck", "false");
     pathInput.placeholder = sampleProjectPath(win);
     pathInput.value = formState.path || "";
-    pathInput.disabled = Boolean(formState.submitting);
+    pathInput.disabled = busy;
 
     const nameInput = document.createElement("input");
     nameInput.type = "text";
@@ -7778,13 +8039,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     nameInput.setAttribute("spellcheck", "false");
     nameInput.placeholder = tr("overlay.wsNamePlaceholder");
     nameInput.value = formState.name || "";
-    nameInput.disabled = Boolean(formState.submitting);
+    nameInput.disabled = busy;
 
     const defCheckbox = document.createElement("input");
     defCheckbox.type = "checkbox";
     defCheckbox.setAttribute("data-field", "workspace-default");
     defCheckbox.checked = Boolean(formState.makeDefault);
-    defCheckbox.disabled = Boolean(formState.submitting);
+    defCheckbox.disabled = busy;
 
     const defLabel = el(
       "label",
@@ -7795,11 +8056,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const cancelBtn = el("button", {
       type: "button",
       class: "gb-btn-ghost",
-      disabled: Boolean(formState.submitting),
+      disabled: busy,
       text: tr("overlay.cancel"),
     });
     cancelBtn.addEventListener("click", () => {
-      if (state.workspaceAddForm?.submitting) return;
+      if (state.workspaceAddForm?.submitting || state.workspaceAddForm?.picking) return;
       state.workspaceAddForm = null;
       renderAll();
     });
@@ -7808,7 +8069,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       type: "submit",
       class: "gb-btn-primary",
       "data-action": "submit-workspace-add",
-      disabled: Boolean(formState.submitting) || !String(formState.path || "").trim(),
+      disabled: busy || !String(formState.path || "").trim(),
       text: formState.submitting ? tr("overlay.wsAdding") : tr("overlay.wsAddTitle"),
     });
 
@@ -7816,7 +8077,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        if (!state.workspaceAddForm?.submitting) {
+        if (!state.workspaceAddForm?.submitting && !state.workspaceAddForm?.picking) {
           state.workspaceAddForm = null;
           renderAll();
         }
@@ -7827,7 +8088,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
     pathInput.addEventListener("input", () => {
       formState.path = pathInput.value;
-      submitBtn.disabled = Boolean(formState.submitting) || !String(formState.path || "").trim();
+      submitBtn.disabled = Boolean(formState.submitting || formState.picking) || !String(formState.path || "").trim();
     });
     pathInput.addEventListener("keydown", handleFieldKeyDown);
 
@@ -7847,10 +8108,27 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       submitWorkspaceAdd();
     });
 
+    let pathControl = pathInput;
+    if (canPickWorkspaceDirectory(state.dashboard)) {
+      const browseBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "gb-ws-browse-btn",
+          "data-action": "pick-workspace-dir",
+          title: tr("overlay.wsBrowseTitle"),
+          disabled: busy,
+        },
+        [svgIcon("folder", 13), el("span", { text: formState.picking ? tr("overlay.wsBrowsing") : tr("overlay.wsBrowse") })]
+      );
+      browseBtn.addEventListener("click", () => pickWorkspaceDirectory());
+      pathControl = el("div", { class: "gb-ws-path-row" }, [pathInput, browseBtn]);
+    }
+
     form.append(
-      el("label", { class: "gb-ws-field" }, [
+      el("div", { class: "gb-ws-field" }, [
         el("span", { class: "gb-ws-label", text: tr("overlay.wsPathLabel") }),
-        pathInput,
+        pathControl,
       ]),
       el("label", { class: "gb-ws-field" }, [
         el("span", { class: "gb-ws-label", text: tr("overlay.wsNameLabel") }),
@@ -8068,9 +8346,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
       const wrap = el("div", { class: "gb-select-wrap" }, [trigger]);
       if (state.projectMenuOpen) {
+        const curSessForMenu = currentChatSession(dash);
         const menu = el("div", { class: "gb-proj-menu", role: "listbox", "aria-label": tr("overlay.selectWorkspaceAria") });
         for (const p of dash.projects) {
           const selected = p.id === state.selectedProjectId;
+          const boundToSession = Boolean(curSessForMenu?.project && curSessForMenu.project === p.id);
           const confirmingThis = allowWorkspaceRemove && state.removingProjectConfirmId === p.id;
           const busyRemovingThis = state.removingProjectId === p.id;
           if (confirmingThis) {
@@ -8124,6 +8404,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             [
               el("span", { class: "gb-proj-item-main" }, [
                 el("span", { class: "gb-proj-item-name", text: p.id }),
+                boundToSession ? el("span", { class: "gb-proj-default", text: tr("overlay.sessionBoundBadge") }) : null,
                 p.isDefault ? el("span", { class: "gb-proj-default", text: tr("overlay.defaultBadge") }) : null,
               ]),
               selected ? el("span", { class: "gb-chip-dot" }) : null,
@@ -8137,6 +8418,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             state.removingProjectConfirmId = null;
             syncPolicySelection(true);
             renderAll();
+            submitSessionProject(p.id);
           });
 
           if (!allowWorkspaceRemove) {
@@ -8386,7 +8668,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           ]
         );
         autoCard.addEventListener("click", () => {
-          if (simpleMode === "auto" && state.skipWebConsent) return;
+          if (simpleMode === "auto") return;
           state.riskConfirm = { kind: "auto_all", checked: false };
           renderTop();
         });
@@ -10146,7 +10428,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   function scanWebConsent() {
     const cards = scanGeminiConsentCards(document, topHost).filter((c) => !bottomHost.contains(c.cardEl));
 
-    // 仅处理属于当前已配置 Bridge 连接的网页确认卡，以及严格指向本机 Bridge origin 的中转命令卡；其他云端应用与陌生命令保留原生确认
+    // 开启「自动跳过网页权限确认」时彻底放开，自动跳过页面上所有确认卡（不再按连接名或命令源拦截）；
+    // 关闭时仅将当前已配置 Bridge 连接的网页确认卡接管展示到灵动岛，其他应用保留原生卡片。
     const allowedConsentSources = [effectiveConnectorName()];
     const bridgeOrigin = state.dashboard?.service?.origin || "";
     const now = Date.now();
@@ -10155,20 +10438,25 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const prevSig = state.detectedConsentCards.map((c) => c.fingerprint).join("|");
     const prevCount = state.detectedConsentCards.length;
     for (const card of cards) {
-      if (!isBridgeConsentCard(card, allowedConsentSources, { bridgeOrigin })) continue;
       const hostEl = card.hideEl || card.cardEl;
       if (state.handledCardEls.has(card.cardEl) || (hostEl && state.handledCardEls.has(hostEl))) continue;
       const lastHandledAt = state.handledFingerprints.get(card.fingerprint) ?? 0;
       const recentlyHandled = now - lastHandledAt < COOLDOWN_MS;
-      if (state.skipWebConsent && !recentlyHandled) {
-        const targetBtn = pickAutoWebConsentButton(card.buttons);
-        if (targetBtn) {
-          state.handledCardEls.add(card.cardEl);
-          if (hostEl) state.handledCardEls.add(hostEl);
-          state.handledFingerprints.set(card.fingerprint, now);
-          safeClickHiddenCardButton(card, targetBtn);
-          continue;
+      if (state.skipWebConsent) {
+        if (!recentlyHandled) {
+          const targetBtn = pickAutoWebConsentButton(card.buttons);
+          if (targetBtn) {
+            state.handledCardEls.add(card.cardEl);
+            if (hostEl) state.handledCardEls.add(hostEl);
+            state.handledFingerprints.set(card.fingerprint, now);
+            safeClickHiddenCardButton(card, targetBtn);
+            continue;
+          }
         }
+        continue;
+      }
+      if (!isBridgeConsentCard(card, allowedConsentSources, { bridgeOrigin })) {
+        continue;
       }
       remaining.push(card);
     }
@@ -10695,6 +10983,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         proj: state.selectedProjectId,
         projs: (state.dashboard?.projects ?? []).map((p) => `${p.id}:${p.isDefault ? 1 : 0}`),
         wsAdd: Boolean(state.dashboard?.capabilities?.workspaceAdd),
+        wsPick: Boolean(state.dashboard?.capabilities?.workspacePick),
         pathReveal: Boolean(state.dashboard?.capabilities?.pathReveal),
         rev: state.policyRevision,
         conns: state.dashboard?.connections?.length ?? 0,
@@ -10748,7 +11037,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         state.projectMenuOpen = false;
         renderTop();
       } else if (state.workspaceAddForm) {
-        if (!state.workspaceAddForm.submitting) {
+        if (!state.workspaceAddForm.submitting && !state.workspaceAddForm.picking) {
           state.workspaceAddForm = null;
           renderAll();
         }

@@ -530,6 +530,161 @@ class DesktopUiTests(unittest.TestCase):
             self.assertNotIn(secret_tok, argv)
             self.assertEqual(env.get("TUNNEL_TOKEN"), secret_tok)
 
+    def test_quick_tunnel_ignores_api_trycloudflare_error_urls(self):
+        from gemini_bridge.cli import start_quick_tunnel_process
+
+        # 1. Error log mentioning https://api.trycloudflare.com/tunnel must fail instead of returning a fake origin.
+        eof_proc = MagicMock()
+        eof_proc.poll.return_value = 1
+        eof_proc.stdout.read1.side_effect = [
+            b'2026-12-11T00:00:00Z ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": EOF\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=eof_proc),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                start_quick_tunnel_process(47645, provider="cloudflare")
+            self.assertIn("api.trycloudflare.com/tunnel", str(ctx.exception))
+
+        # 2. 429 on api.trycloudflare.com/tunnel must surface rate-limit guidance rather than matching api.trycloudflare.com.
+        rl_proc = MagicMock()
+        rl_proc.poll.return_value = 1
+        rl_proc.stdout.read1.side_effect = [
+            b'ERR Post "https://api.trycloudflare.com/tunnel": 429 Too Many Requests\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=rl_proc),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                start_quick_tunnel_process(47645, provider="cloudflare")
+            self.assertIn("429", str(ctx.exception))
+
+        # 3. Retry after api.trycloudflare.com error still picks up a real tunnel subdomain (including api-* prefix).
+        ok_proc = MagicMock()
+        ok_proc.poll.return_value = None
+        ok_proc.stdout.read1.side_effect = [
+            b'ERR Post "https://api.trycloudflare.com/tunnel": EOF\n',
+            b'INF |  https://api-dog-cat-bird.trycloudflare.com  |\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=ok_proc),
+        ):
+            origin, proc = start_quick_tunnel_process(47645, provider="cloudflare")
+            self.assertEqual(origin, "https://api-dog-cat-bird.trycloudflare.com")
+            self.assertIs(proc, ok_proc)
+
+    def test_quick_tunnel_auto_falls_back_to_localhost_run_on_429(self):
+        import io
+        from gemini_bridge import cli as bridge_cli
+
+        cf_proc = MagicMock()
+        cf_proc.poll.return_value = 1
+        cf_proc.stdout.read1.side_effect = [
+            b'ERR quick tunnel provisioning failed with status 429\n',
+            b"",
+        ]
+        ssh_proc = MagicMock()
+        ssh_proc.pid = 54321
+        ssh_proc.poll.return_value = None
+        ssh_proc.stdout.read1.side_effect = [
+            b'To manage custom domains go to https://admin.localhost.run/\n',
+            b'b62b577f916d47.app.lhr.life tunneled with tls termination, https://b62b577f916d47.app.lhr.life\n',
+            b"",
+        ]
+        stderr_buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with (
+                patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+                patch("gemini_bridge.cli._find_ssh", return_value="/usr/bin/ssh"),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job", return_value=None),
+                patch("gemini_bridge.cli.subprocess.Popen", side_effect=[cf_proc, ssh_proc]) as popen_mock,
+                patch("sys.stderr", stderr_buf),
+            ):
+                origin, proc = bridge_cli.start_quick_tunnel_process(47645, directory=state, provider="auto")
+                self.assertEqual(origin, "https://b62b577f916d47.app.lhr.life")
+                self.assertIs(proc, ssh_proc)
+                self.assertEqual(popen_mock.call_count, 2)
+                ssh_argv = popen_mock.call_args_list[1].args[0]
+                self.assertIn("nokey@localhost.run", ssh_argv)
+                self.assertIn("PubkeyAuthentication=no", ssh_argv)
+                self.assertIn("localhost.run", stderr_buf.getvalue())
+                saved = json.loads((state / "tunnel.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["pid"], 54321)
+                self.assertEqual(saved["process"], "ssh")
+                bridge_cli.stop_tunnel_process(proc)
+                self.assertFalse((state / "tunnel.json").exists())
+
+    def test_tunnel_tracks_managed_pid_cleans_stale_and_warns_external_cloudflared(self):
+        import io
+        from gemini_bridge import cli as bridge_cli
+
+        self.assertFalse(bridge_cli._is_cloudflared_pid(os.getpid()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            meta = state / "tunnel.json"
+            meta.write_text(json.dumps({"pid": 999999, "kind": "named"}), encoding="utf-8")
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 43210
+            fake_proc.poll.return_value = None
+            fake_proc.stdout.read1.return_value = b""
+
+            stderr_buf = io.StringIO()
+            with (
+                patch("gemini_bridge.cli._find_cloudflared", return_value="/usr/bin/cloudflared"),
+                patch("gemini_bridge.cli._terminate_pid", return_value=True) as term_mock,
+                patch("gemini_bridge.cli._find_external_cloudflared_pids", return_value=[4242, 7777]),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job", return_value=None),
+                patch("gemini_bridge.cli.subprocess.Popen", return_value=fake_proc),
+                patch("sys.stderr", stderr_buf),
+            ):
+                origin, proc = start_named_tunnel_process(
+                    "fake-token", "https://mcp.example.com", 47645, directory=state
+                )
+                self.assertEqual(origin, "https://mcp.example.com")
+                term_mock.assert_called_once_with(999999)
+                saved = json.loads(meta.read_text(encoding="utf-8"))
+                self.assertEqual(saved["pid"], 43210)
+                self.assertEqual(saved["kind"], "named")
+                self.assertIn("4242, 7777", stderr_buf.getvalue())
+                self.assertIn("4242, 7777", getattr(proc, "_gb_tunnel_warning", ""))
+
+                bridge_cli.stop_tunnel_process(proc)
+                self.assertFalse(meta.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object test")
+    def test_windows_kill_on_close_job_terminates_tunnel_child_when_job_closes(self):
+        import subprocess
+        from gemini_bridge import cli as bridge_cli
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            job = bridge_cli._attach_windows_kill_on_close_job(proc)
+            self.assertIsNotNone(job)
+            self.assertIs(getattr(proc, "_gb_windows_job", None), job)
+            # Closing only the job handle simulates parent crash / window close.
+            job.Close()
+            proc._gb_windows_job = None
+            proc.wait(timeout=3)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
     def test_prefs_port_range_auto_mkdir_and_no_env_mutation(self):
         self.assertIsNone(sanitize_desktop_prefs({"port": 80})["port"])
         self.assertIsNone(sanitize_desktop_prefs({"port": 1023})["port"])

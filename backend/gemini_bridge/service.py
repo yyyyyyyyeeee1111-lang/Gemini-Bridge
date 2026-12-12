@@ -175,6 +175,7 @@ def build_app(
     extensions.capabilities["command"] = True
     extensions.capabilities["sessionTickets"] = True
     extensions.capabilities["sessionModes"] = True
+    extensions.capabilities["sessionProjects"] = True
     extensions.load(plugins)
     permissions = Permissions(
         mcp, projects, auth, state / "control.sqlite3", extensions, approval_wait=approval_wait

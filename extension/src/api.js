@@ -145,6 +145,9 @@ export const resolveFileCard = (fileRef, chatPath) =>
 export const revealFileCard = (fileRef, chatPath) =>
   request("fileCards.reveal", { fileRef, chatPath });
 
+export const pickWorkspaceDirectory = (initialPath = "") =>
+  request("projects.pick", initialPath ? { initialPath } : {});
+
 export const addWorkspace = (path, name = "", makeDefault = false) =>
   request("projects.add", { path, name, makeDefault });
 
@@ -184,6 +187,9 @@ export const chatTicket = (cid, path, draftToken, lookupOnly = false) =>
 
 export const setSessionMode = (cid, path, mode) =>
   request("session.mode", { cid, path, mode });
+
+export const setSessionProject = (cid, path, project) =>
+  request("session.project", { cid, path, project });
 
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });

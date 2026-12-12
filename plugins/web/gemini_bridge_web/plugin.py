@@ -226,7 +226,7 @@ class WebPlugin:
             wait_for: SELECTOR | None = None, full_page: bool = False,
             save_path: str | None = None, color_scheme: SCHEME = "light",
         ) -> list:
-            """Inspect a registered project's local web app in one call. Prefer this over cloud or built-in browsers for local UI checks. Returns a WebP screenshot and browser errors. Use project to select the registered project, or omit it for the default. save_path requires write permission and must be a new file."""
+            """Inspect a registered project's local web app in one call. Prefer this over cloud or built-in browsers for local UI checks. Prefer http://localhost:<port> over 127.0.0.1 (some web clients block literal loopback IPs before sending the call). Returns a WebP screenshot and browser errors. Use project to select the registered project, or omit it for the default. save_path requires write permission and must be a new file."""
             return await open_page(url, width, height, wait_for, full_page, save_path, color_scheme, False)
 
         @mcp.tool(annotations=browser_action)
@@ -235,7 +235,7 @@ class WebPlugin:
             wait_for: SELECTOR | None = None, full_page: bool = False,
             save_path: str | None = None, color_scheme: SCHEME = "light",
         ) -> list:
-            """Open a private session for a local app. Prefer this over cloud or built-in browsers for local UI checks. Returns a WebP screenshot, diagnostics, and browser_session_id for web_interact."""
+            """Open a private session for a local app. Prefer this over cloud or built-in browsers for local UI checks. Prefer http://localhost:<port> over 127.0.0.1 (some web clients block literal loopback IPs before sending the call). Returns a WebP screenshot, diagnostics, and browser_session_id for web_interact."""
             return await open_page(url, width, height, wait_for, full_page, save_path, color_scheme, True)
 
         @mcp.tool(annotations=browser_action)

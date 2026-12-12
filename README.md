@@ -8,7 +8,7 @@ Zero port-forwarding and zero VPS required: works out of the box with a free **C
 
 ## Paste to Your Local Agent to Install
 
-> Please install the latest official release of https://github.com/Sword-New-New/Gemini-Bridge. Check Releases first, confirm my OS and daily browser, and follow the matching instructions to install both the browser extension and local service. Let me pick a test folder and guide me through pairing with Gemini. Set read permissions to allow and write permissions to ask for the test project. Finally, verify with a new file: confirm it does not exist before approval, and can be read back with the expected content only after I click "Allow once". I will handle login and authorization confirmations myself.
+> Please install the latest official release of https://github.com/Sword-New-New/Gemini-Bridge using its one-click bootstrap script (`scripts/bootstrap.ps1` on Windows, `scripts/bootstrap.sh` on Linux/macOS). Do not ask me to copy a Chrome Extension ID—v0.2.0+ uses a fixed pre-registered ID. Let me pick a test folder and guide me through pairing with Gemini (if Cloudflare Quick Tunnel hits 429, let it auto-fallback or use `--tunnel-provider localhost.run`). Set read permissions to allow and write permissions to ask for the test project. Finally, verify with a new file: confirm it does not exist before approval, and can be read back with the expected content only after I click "Allow once". I will handle login and authorization confirmations myself.
 
 Supports **Linux and Windows**. Optional headless web preview is available on both platforms, and Godot playtesting/recording is verified on Linux. Web screenshots are saved locally alongside console/network diagnostics; if Gemini Web occasionally fails to read an MCP image block directly, attach the saved screenshot file to the chat.
 
@@ -23,7 +23,7 @@ Supports **Linux and Windows**. Optional headless web preview is available on bo
 - **Guardrailed Permission Controls**:
   - Opens to a clean summary (**Ask** / **Auto-allow** plus an independent *Auto-skip web consent* toggle synced across tabs), while granular per-action three-state toggles live inside a collapsed *More Settings* drawer (with one-click revocation of approved command prefixes).
   - Custom exceptions (e.g., auto-allow delete or a specific command prefix) are surfaced directly in the summary so you always know your current risk posture.
-  - *Auto-skip web consent* is **off by default** (scoped strictly to your local Bridge connection) and requires explicit confirmation before enabling.
+  - *Auto-skip web consent* is **off by default** and controlled independently (once enabled, it skips all confirmation cards on the Gemini page, including other cloud apps and run-command cards) and requires explicit confirmation before enabling.
 - **Single-Codebase MV3 Extension**: Zero-dependency build outputs packages for both **Firefox** (Mozilla AMO signed `.xpi` on Releases) and **Chrome / Edge / Brave** with minimal permissions (`https://gemini.google.com/*`, `nativeMessaging`, and local `storage`). **Zero telemetry, zero data collection.**
 - **Modular Plugin Architecture**: The core stays lean with no browser-engine or game-engine dependencies. Install optional plugins like `plugins/web` (local headless Chromium screenshots & console/network diagnostics) or `plugins/godot` as needed—permission switches appear automatically in *More Settings*.
 - **Standalone Desktop Companion (Windows)**: Run `gemini-bridge app` for a native window and system tray that shares the local control plane in-process (no extra HTTP control port). Start/stop `tunnel` or `serve`, configure a Cloudflare Named Tunnel, or enable 256-bit secret-URL mode for direct pairing with the official Windows Gemini desktop client without external browser OAuth redirects.
@@ -53,6 +53,35 @@ Supports **Linux and Windows**. Optional headless web preview is available on bo
 
 ---
 
+## One-Click Install (Recommended)
+
+No pre-installed Python, Git, PowerShell 7, or `cloudflared` required. The bootstrap script fetches the latest release, provisions an isolated Python 3.11+ environment via `uv`, downloads `cloudflared`, extracts the Chromium extension to a permanent folder, and pre-registers its deterministic Extension ID (no manual 32-character ID copying required).
+
+### Windows (run in regular built-in PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/bootstrap.ps1 | iex
+```
+
+By default on Windows, this installs the **Desktop Companion + Desktop shortcut + `cloudflared` + pre-registered Chromium extension** (`%LOCALAPPDATA%\GeminiBridge\extension\chromium`):
+- **Official Windows Gemini desktop client**: Double-click the **Gemini Bridge** Desktop shortcut to add a project folder, start the tunnel, and copy the `/mcp` URL—no browser extension required.
+- **Chrome / Edge / Brave web UI**: Open `chrome://extensions` (or `edge://extensions`) → enable **Developer mode** → **Load unpacked** → select `%LOCALAPPDATA%\GeminiBridge\extension\chromium` (the Extension ID is already pre-registered).
+- Optional plugins: set `$env:GEMINI_BRIDGE_WEB = '1'` before running the command above; pin a specific tag with `$env:GEMINI_BRIDGE_VERSION = 'v0.2.2'`.
+
+### Linux / macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/bootstrap.sh | bash
+```
+
+With optional plugins:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/bootstrap.sh | bash -s -- --web --godot
+```
+
+---
+
 ## Manual Installation
 
 ### 0. Get the Local Service
@@ -77,31 +106,28 @@ Build outputs are written to `dist/`:
 - **Chrome / Edge / Brave**:
   1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
   2. Click **Load unpacked** and select the extracted folder (or `dist/chromium/` when building from source).
-  3. Copy the **Extension ID** shown on the card for the next step.
+  3. The Extension ID is fixed (`emacdnjklablpggjeffmmnmjpfdjieal`) via `manifest.chromium.json` and pre-registered automatically by the install scripts—**no manual ID copying required** (only pass `-ChromeId` / `--chrome-id` if you customized the manifest key).
 - **Firefox**:
   - Daily use: Download the Mozilla-signed `.xpi` from Releases and drag it into Firefox to install.
   - Development: Run `web-ext run --source-dir dist/firefox --start-url https://gemini.google.com/app`.
 
 ### 2. Install the Local Service & Register Native Messaging
 
-On **Windows**, run in a regular (non-elevated) user PowerShell so Edge or Firefox reads the same user profile. Omit `-ChromeId` for Firefox; append `-Web` for local web screenshot support:
+On **Windows**, run in a regular (non-elevated) built-in `powershell` (or `pwsh`). Both Firefox and the fixed Chromium Extension ID are registered automatically; append `-Web` for local web screenshot support:
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\scripts\install.ps1 -ChromeId <EXTENSION_ID>
+# Recommended: install local service + desktop companion + desktop shortcut
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Desktop -Shortcut
 
-# For the official Windows Gemini desktop client (no browser extension required),
-# install the standalone desktop companion and create a desktop shortcut:
-pwsh -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Desktop -Shortcut
+# Core CLI & browser Native Host only (without desktop companion)
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
 Open a new terminal after installation. On **Linux**:
 
 ```bash
-# Firefox (or base installation)
+# Base installation (auto-registers Firefox + fixed Chromium Extension ID)
 bash scripts/install.sh
-
-# Chrome / Edge / Brave (pass one or more --chrome-id flags):
-bash scripts/install.sh --chrome-id <EXTENSION_ID>
 
 # Optional: install local headless web preview & screenshot plugin
 bash scripts/install.sh --web
@@ -124,7 +150,7 @@ On Windows, register projects with e.g. `gemini-bridge add "D:\MyProject"`. Quic
 
 Paste the printed `/mcp` HTTPS URL into Gemini's Custom Connected App (MCP) settings. On first pairing, run `gemini-bridge approve <PAIRING_CODE>` in your terminal to authorize locally, then refresh Gemini—the control island turns green when connected.
 
-> **Bring your own gateway**: Prefer your own HTTPS reverse proxy, Tailscale Funnel, or loopback-only setup? Use `gemini-bridge serve --origin https://your-domain.example`. For a fixed Cloudflare domain, pass `--tunnel-token <TOKEN> --origin https://your-domain.example` to `tunnel` or `app` (prefer setting `GEMINI_BRIDGE_TUNNEL_TOKEN` via environment variable).
+> **Bring your own gateway**: Prefer your own HTTPS reverse proxy, Tailscale Funnel, or loopback-only setup? Use `gemini-bridge serve --origin https://your-domain.example`. If Quick Tunnel hits **HTTP 429 rate limits** or you want a fixed Cloudflare domain, pass `--tunnel-token <TOKEN> --origin https://your-domain.example` to `tunnel` or `app` (prefer setting `GEMINI_BRIDGE_TUNNEL_TOKEN` via environment variable; see the step-by-step [Cloudflare Named Tunnel Guide](docs/CLOUDFLARE_NAMED_TUNNEL.md)).
 > For the official Windows desktop client, launch `gemini-bridge app` (or the desktop shortcut) to manage `tunnel`/`serve`, optionally enable *Secret-URL mode* (no browser OAuth redirect), and copy the MCP URL with one click. Never sync your local state directory to cloud drives. See [backend/README.md](backend/README.md) for full CLI and test documentation.
 
 ### 4. Activate & Verify in a New Chat
@@ -170,7 +196,7 @@ After installing a plugin and restarting `gemini-bridge`, its three-state permis
 - **Standard Official Protocol**: Tool calls use Google's official Custom Connected Apps (remote MCP) protocol. Gemini Bridge **does not reverse-engineer private web APIs, bypass paywalls or authentication, or automate unattended bulk requests**. The in-page island is strictly a local control and approval UI; activation is user-initiated and never sends messages on your behalf.
 - **Platform Policy Boundaries**:
   - Gemini Bridge does not bundle autonomous agent-to-agent dispatch adapters, aligning with Google's [Connected Apps Policy](https://developers.google.com/connected-apps/connected-apps-policy).
-  - *Auto-skip web consent* is **off by default** (linked when enabling *Auto-allow*), scoped only to your local Bridge connection, while all local writes, deletes, and commands remain governed by Bridge's local permission engine.
+  - *Auto-skip web consent* is **off by default** and controlled independently (never auto-enabled by *Auto-allow*); once enabled, it skips all web confirmation prompts on the Gemini page (including renamed connectors, other cloud apps, and run-command cards), while all local writes, deletes, and commands remain governed by Bridge's local permission engine.
   - We recommend setting your connector to **Always allow** via Gemini's *More → Customize* menu first. Automatically skipping platform consent prompts may violate Google's [Connected Apps Policy](https://developers.google.com/connected-apps/connected-apps-policy) or [Gemini Guidelines](https://support.google.com/gemini/answer/18481641) and could result in service restrictions—enabling it is your informed choice and responsibility.
 - **Local Security & Responsibility**:
   - `run_command` executes under your OS user account and, when permitted, can access local resources outside registered projects. Always work under Git version control and use per-session *Read-only* or *Ask* restrictions as needed.

@@ -5,6 +5,7 @@ import {
   addWorkspace,
   cancelNote,
   chatTicket,
+  pickWorkspaceDirectory,
   removeWorkspace,
   resolveFileCard,
   revealFileCard,
@@ -17,6 +18,7 @@ import {
   saveProjectPolicy,
   setLanguage,
   setSessionMode,
+  setSessionProject,
   stopCall,
 } from "./api.js";
 
@@ -215,6 +217,8 @@ async function handleOperation(message, sender) {
       return resolveFileCard(message.fileRef, message.chatPath);
     case "fileCards.reveal":
       return revealFileCard(message.fileRef, message.chatPath);
+    case "projects.pick":
+      return pickWorkspaceDirectory(message.initialPath ?? "");
     case "projects.add":
       return addWorkspace(message.path, message.name, message.makeDefault);
     case "projects.remove":
@@ -241,6 +245,8 @@ async function handleOperation(message, sender) {
       return chatTicket(message.cid, message.path, message.draftToken, message.lookupOnly);
     case "session.mode":
       return setSessionMode(message.cid, message.path, message.mode);
+    case "session.project":
+      return setSessionProject(message.cid, message.path, message.project);
     case "prefs.setLanguage":
       return setLanguage(message.lang);
     case "update.check":

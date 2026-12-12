@@ -285,6 +285,70 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await pool.shutdown()
 
+    async def test_chromium_launch_retries_once_on_timeout(self):
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        from gemini_bridge_web import browser as browser_mod
+
+        class FakeBrowser:
+            def __init__(self):
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+
+        class FakePlaywright:
+            def __init__(self, outcomes):
+                self.outcomes = list(outcomes)
+                self.calls = 0
+                self.chromium = self
+
+            async def launch(self, **kwargs):
+                self.calls += 1
+                outcome = self.outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        # 1. Succeeds on the retry after an initial cold-start timeout
+        ok_browser = FakeBrowser()
+        pw_retry_ok = FakePlaywright([PlaywrightTimeoutError("cold start timeout"), ok_browser])
+        launched = await BrowserPool._launch_browser(pw_retry_ok, "http://127.0.0.1:9999")
+        self.assertIs(launched, ok_browser)
+        self.assertEqual(pw_retry_ok.calls, 2)
+
+        # 2. Propagates timeout and releases session slot after exhausting retries
+        pw_double_timeout = FakePlaywright([
+            PlaywrightTimeoutError("first timeout"),
+            PlaywrightTimeoutError("second timeout"),
+        ])
+
+        class FakeAsyncPlaywright:
+            async def __aenter__(self):
+                return pw_double_timeout
+
+            async def __aexit__(self, *exc):
+                return False
+
+        pool = BrowserPool()
+        with patch.object(browser_mod, "async_playwright", return_value=FakeAsyncPlaywright()):
+            with self.assertRaises(PlaywrightTimeoutError):
+                await pool.create(Origin.parse(self.url), self.cid, "demo", lambda: True, 400, 300, "light")
+        self.assertEqual(pw_double_timeout.calls, 2)
+        self.assertEqual(pool.count, 0)
+
+        # 3. Does not retry non-timeout launch failures
+        pw_non_timeout = FakePlaywright([RuntimeError("browser binary missing")])
+        with self.assertRaisesRegex(RuntimeError, "browser binary missing"):
+            await BrowserPool._launch_browser(pw_non_timeout, "http://127.0.0.1:9999")
+        self.assertEqual(pw_non_timeout.calls, 1)
+
+    async def test_web_tool_descriptions_prefer_localhost(self):
+        catalog = {tool.name: tool.description or "" for tool in await self.mcp.list_tools()}
+        for name in ("web_open", "web_screenshot"):
+            with self.subTest(tool=name):
+                self.assertIn("http://localhost:<port>", catalog[name])
+                self.assertIn("127.0.0.1", catalog[name])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -114,6 +114,12 @@
       }
       return sendOp("fileCards.reveal", { fileRef, chatPath });
     },
+    pickWorkspaceDirectory: async (initialPath = "") => {
+      if (!navigator.userActivation?.isActive) {
+        throw Object.assign(new Error("请点击浏览按钮选择本机文件夹。"), { code: "invalid_request" });
+      }
+      return sendOp("projects.pick", initialPath ? { initialPath } : {});
+    },
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     removeWorkspace: (projectId) => sendOp("projects.remove", { projectId }),
     getDashboard: () => sendOp("dashboard.get"),
@@ -136,6 +142,7 @@
     chatTicket: (cid, path, draftToken, lookupOnly = false) =>
       sendOp("session.ticket", { cid, path, lookupOnly, ...(draftToken ? {draftToken} : {}) }),
     setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
+    setSessionProject: (cid, path, project) => sendOp("session.project", { cid, path, project }),
     checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),
     getDismissedUpdateVersion: () => storageGetRaw(DISMISSED_UPDATE_KEY, "").then((v) => String(v ?? "").trim()),
     setDismissedUpdateVersion: (value) => storageSetRaw(DISMISSED_UPDATE_KEY, String(value ?? "").trim()),

@@ -16,11 +16,13 @@ const transport = {
   listApprovals: () => mock.listApprovals(),
   decideApproval: (id, decision) => mock.decideApproval(id, decision),
   listActivity: (cursor = null) => mock.listActivity(cursor),
+  pickWorkspaceDirectory: (initialPath = "") => mock.pickWorkspaceDirectory(initialPath),
   addWorkspace: (path, name = "", makeDefault = false) => mock.addWorkspace(path, name, makeDefault),
   revealPath: (path, projectId = null) => mock.revealPath(path, projectId),
   enqueueNote: (text, mode = "note", cid = "*") => mock.enqueueNote(text, mode, cid),
   cancelNote: (id) => mock.cancelNote(id),
   setSessionMode: (cid, path, mode) => mock.setSessionMode(cid, path, mode),
+  setSessionProject: (cid, path, project) => mock.setSessionProject(cid, path, project),
 };
 
 const overlay = mountGeminiBridgeOverlay({

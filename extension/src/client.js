@@ -71,6 +71,11 @@ export async function revealPath(path, projectId = null) {
   return realApi.revealPath(path, projectId);
 }
 
+export async function pickWorkspaceDirectory(initialPath = "") {
+  if (!IS_LIVE) return (await ensureMock()).pickWorkspaceDirectory(initialPath);
+  return realApi.pickWorkspaceDirectory(initialPath);
+}
+
 export async function addWorkspace(path, name = "", makeDefault = false) {
   if (!IS_LIVE) return (await ensureMock()).addWorkspace(path, name, makeDefault);
   return realApi.addWorkspace(path, name, makeDefault);
@@ -115,6 +120,11 @@ export async function cancelNote(id) {
 export async function setSessionMode(cid, path, mode) {
   if (!IS_LIVE) return (await ensureMock()).setSessionMode(cid, path, mode);
   return realApi.setSessionMode(cid, path, mode);
+}
+
+export async function setSessionProject(cid, path, project) {
+  if (!IS_LIVE) return (await ensureMock()).setSessionProject(cid, path, project);
+  return realApi.setSessionProject(cid, path, project);
 }
 
 export async function setLanguage(lang) {

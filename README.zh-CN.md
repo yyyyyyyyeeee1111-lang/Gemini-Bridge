@@ -6,7 +6,7 @@
 
 ## 复制给本机 Agent 安装
 
-> 请帮我安装 https://github.com/Sword-New-New/Gemini-Bridge 的最新正式版。先看 Releases，确认我的操作系统和日常浏览器，再按对应版本的说明安装扩展和本机助手。让我选择一个测试目录，带我完成 Gemini 配对。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
+> 请帮我安装 https://github.com/Sword-New-New/Gemini-Bridge 的最新正式版，优先使用仓库里的「一键安装」脚本（Windows 用 `scripts/bootstrap.ps1`，Linux/macOS 用 `scripts/bootstrap.sh`），不要手动复制扩展 ID（v0.2.0 起已固定并自动预注册）。安装完成后让我选择一个测试目录，带我完成 Gemini 配对（如果 Cloudflare 临时隧道 429，直接用内置自动降级或 `--tunnel-provider localhost.run`）。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
 
 支持 **Linux 和 Windows**。网页预览可选安装，Godot 试玩与录制在 Linux 上验证。网页截图可保存并返回诊断信息；实测中 Gemini 网页有时无法识别 MCP 返回的图片内容，此时可以把保存的图片直接附到对话。
 
@@ -21,7 +21,7 @@
 - **防误触的简洁权限模式**：
   - 每次打开权限设置默认仅显示摘要（**审批** / **自动放行（完全放开）** + 独立的「自动跳过网页权限确认」开关，跨标签页自动同步），细粒度三态控制收纳在默认折叠的「更多设置」中（已放行的同类命令前缀支持一键撤销）；
   - 若高危操作、命令行、预设任务或插件存在自定义例外，摘要区会显式标出（如 `自定义 · 删除自动放行`、`自定义 · npm 命令自动放行`），避免误判当前风险状态；
-  - 「自动跳过网页权限确认」**默认关闭**（仅作用于当前本机连接，不影响其他云端应用；开启「完全放开」时会联动开启）。手动开启该开关或「完全放开」均需阅读风险提示并勾选确认。
+  - 「自动跳过网页权限确认」**默认关闭**且与「完全放开」独立管控（开启后会跳过当前 Gemini 网页中的全部确认卡，含其他云端应用与运行命令确认卡）。手动开启该开关或「完全放开」均需阅读风险提示并勾选确认。
 - **一码双端浏览器扩展**：同一份前端源码零依赖构建出 **Firefox** 与 **Chrome / Edge / Brave** 双端 MV3 扩展包（附备用侧栏），权限最小化（仅限 `https://gemini.google.com/*`、`nativeMessaging` 与扩展私有 `storage`），**零遥测、零数据收集**。
 - **插件化架构（通用核心 + 可选扩展）**：未安装领域插件时核心保持极简通用；安装如 `plugins/web`（本机无头 Chromium 网页截图与报错诊断）或 `plugins/godot` 等可选插件后，后端自动上报插件权限分组，前端「更多设置」动态呈现对应开关。
 - **独立桌面审批伴侣（支持官方桌面客户端）**：可选运行 `gemini-bridge app` 启动原生窗口与系统托盘（通过同进程桥接复用本机控制面、不额外暴露 HTTP 控制端口），支持界面内静默启停 `tunnel` / `serve`、Cloudflare Named Tunnel 固定域名、以及可选的 256 位私密网址直连模式（免外部浏览器 OAuth 跳转，兼容官方 Windows Gemini 桌面客户端直接绑定）。
@@ -51,6 +51,35 @@
 
 ---
 
+## 一键安装（推荐）
+
+无需提前安装 Python、Git、PowerShell 7 或 `cloudflared`。脚本会自动拉取最新正式版、通过独立 `uv` 托管 Python 环境、自动下载 `cloudflared`，并把 Chromium 扩展解压到固定目录且预注册固定扩展 ID（不再需要手动复制 32 位扩展 ID）。
+
+### Windows（普通用户 PowerShell 直接运行）
+
+```powershell
+irm https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/bootstrap.ps1 | iex
+```
+
+默认会同时装好 **桌面审批伴侣 + 桌面快捷方式 + `cloudflared` + 预注册的浏览器扩展目录**（`%LOCALAPPDATA%\GeminiBridge\extension\chromium`）：
+- **使用官方 Windows Gemini 桌面客户端**：直接双击桌面上的 **Gemini Bridge** 快捷方式，界面内添加项目目录、启动隧道并复制 `/mcp` 地址即可，无需安装浏览器扩展。
+- **使用 Chrome / Edge / Brave 网页版**：打开 `chrome://extensions`（或 `edge://extensions`）→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选中终端打印的 `%LOCALAPPDATA%\GeminiBridge\extension\chromium` 目录即可生效（无需复制扩展 ID，也无需重跑脚本）。
+- 如需顺带安装网页截图插件，先执行 `$env:GEMINI_BRIDGE_WEB = '1'` 再运行上方命令；如需指定版本，可设置 `$env:GEMINI_BRIDGE_VERSION = 'v0.2.2'`。
+
+### Linux / macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/bootstrap.sh | bash
+```
+
+如需同时安装可选插件，可传参运行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/bootstrap.sh | bash -s -- --web --godot
+```
+
+---
+
 ## 手动安装
 
 ### 0. 获取本机助手
@@ -75,30 +104,28 @@ node extension/build.mjs
 - **Chrome / Edge / Brave**：
   1. 打开 `chrome://extensions`（或 `edge://extensions`），开启右上角「开发者模式」；
   2. 点击「加载已解压的扩展程序」，选择刚解压的目录（自行构建时选 `dist/chromium/`）；
-  3. 记下扩展卡片上的 **扩展 ID**，下一步注册本机通信时会用到。
+  3. 扩展 ID 已通过 `manifest.chromium.json` 固定为 `emacdnjklablpggjeffmmnmjpfdjieal` 并由安装脚本自动预注册，**无需手动复制扩展 ID**（仅当你自行移除了 `key` 或魔改构建时才需要额外传 `-ChromeId` / `--chrome-id`）。
 - **Firefox**：
   - 日常安装：直接下载发布页的 Mozilla 签名开源版 `.xpi`，拖入 Firefox 并确认添加；普通扩展 ZIP 供构建和验证使用。
   - 开发体验：运行 `web-ext run --source-dir dist/firefox --start-url https://gemini.google.com/app`。
 
 ### 2. 安装本机服务并注册浏览器
 
-Windows 请在日常登录的普通用户 PowerShell 中执行，确保 Edge 或 Firefox 能读取同一用户的配置。Firefox 可省略 `-ChromeId`，需要网页截图时追加 `-Web`。
+Windows 请在日常登录的普通用户 PowerShell（系统自带 `powershell` 或 `pwsh` 均可）中执行，脚本会自动注册 Firefox 与固定 ID 的 Chromium 扩展；需要网页截图时追加 `-Web`：
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\scripts\install.ps1 -ChromeId <扩展ID>
+# 推荐：安装本机服务 + 桌面审批伴侣 + 桌面快捷方式（同时预注册 Firefox / Chrome / Edge / Brave）
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Desktop -Shortcut
 
-# 若配合官方 Windows Gemini 桌面客户端使用（无需浏览器扩展），推荐通过脚本（或 editable 方式 `pip install -e ./backend[desktop]`）安装独立桌面审批伴侣并创建桌面快捷方式：
-pwsh -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Desktop -Shortcut
+# 仅安装核心 CLI 与浏览器 Native Host（不含桌面伴侣）
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
 安装结束后新开一个终端。Linux 使用以下命令：
 
 ```bash
-# Firefox（或通用安装）
+# 通用安装（自动注册 Firefox 与固定 ID 的 Chromium 扩展）
 bash scripts/install.sh
-
-# 若使用 Chrome / Edge / Brave，传入扩展详情页显示的扩展 ID（可重复传入多个）：
-bash scripts/install.sh --chrome-id <你的扩展ID>
 
 # 如需顺带安装可选的本机 Web 预览与截图插件，追加 --web：
 bash scripts/install.sh --web
@@ -121,7 +148,7 @@ Windows 登记项目时可用 `gemini-bridge add "D:\我的项目"`。临时隧�
 
 将终端打印的 `/mcp` HTTPS 地址填入 Gemini 网页端的 MCP 连接配置，首次配对时按提示在终端执行一次 `gemini-bridge approve <配对码>` 完成本机确认；刷新 Gemini 页面后浮岛控制条自动亮绿灯即可使用。
 
-> 如你有自己的 HTTPS 反向代理或仅需纯回环监听，可改用 `gemini-bridge serve --origin https://your-domain.example`；如需固定公网域名，可在 `tunnel` / `app` 传入 `--tunnel-token <TOKEN> --origin https://your-domain.example`。
+> 如你有自己的 HTTPS 反向代理或仅需纯回环监听，可改用 `gemini-bridge serve --origin https://your-domain.example`；若免费临时隧道遇到 **429 限流**或希望使用固定公网域名，可在 `tunnel` / `app` 传入 `--tunnel-token <TOKEN> --origin https://your-domain.example`（完整图文步骤与避坑指南见 [Cloudflare Named Tunnel 固定域名接入指南](docs/CLOUDFLARE_NAMED_TUNNEL.md)）。
 > 使用官方桌面客户端时，可直接运行 `gemini-bridge app`（或双击桌面快捷方式）打开独立审批伴侣（目前主要面向 Windows，Linux 仍推荐浏览器扩展），在界面内静默启停 `tunnel` / `serve`、按需勾选「兼容客户端授权（私密网址，免浏览器跳转）」并一键复制 MCP 网址完成绑定。请注意不要将本机状态目录同步到网盘，Named Tunnel 令牌建议优先通过 `GEMINI_BRIDGE_TUNNEL_TOKEN` 环境变量传入；更多命令行与回归测试说明详见 [backend/README.md](backend/README.md)。
 
 ### 4. 在新对话中一键激活与验证
@@ -167,7 +194,7 @@ python3 -m http.server 18765 --bind 127.0.0.1 --directory extension/src
 - **基于官方标准协议**：本项目的工具调用链路基于 Google 官方支持的 Custom Connected Apps（标准远程 MCP 协议），**不逆向网页私有接口、不绕过付费墙或账号鉴权、不提供无人值守批量请求能力**。页内灵动岛仅作为本地辅助控制台与审批界面，激活挂载由用户主动点击且不会代发消息。
 - **平台政策收口**：
   - 本项目不内置第三方自主 Agent 跨代理派单适配器，遵循 Google [Connected Apps 政策](https://developers.google.com/connected-apps/connected-apps-policy) 关于 Agent-to-agent integrations 的边界要求。
-  - 扩展内置的「自动跳过网页权限确认」**默认关闭**（开启「完全放开」时会联动开启），仅针对当前本机连接的确认卡（含运行命令/脚本确认卡），其他云端应用仍保留网页确认，且本机写入、删除与命令执行仍受 Bridge 权限系统约束。
+  - 扩展内置的「自动跳过网页权限确认」**默认关闭**且独立管控（不随「完全放开」自动开启）；一旦开启将自动跳过当前 Gemini 网页中的全部确认卡（含不同名称连接、其他云端应用及运行命令/脚本确认卡），但本机写入、删除与命令执行仍受 Bridge 权限系统约束。
   - 建议优先在 Gemini「更多 → 自定义」中将自己注册的工具设为「始终允许（Always allow）」，可显著降低确认卡片的弹出概率。自动跳过平台确认可能违反 Google 的 [Connected Apps 政策](https://developers.google.com/connected-apps/connected-apps-policy) 或 [Gemini 使用准则](https://support.google.com/gemini/answer/18481641) 并导致服务使用受限，是否开启由用户知情自选并自行承担相关风险。
 - **本机安全与使用责任**：
   - 本机命令执行（`run_command`）运行在当前操作系统账号权限下，一旦放开可能访问已登记项目外的本机资源；建议始终在 Git 版本控制下使用，并按需开启「仅只读」或「每次询问」会话收紧模式。

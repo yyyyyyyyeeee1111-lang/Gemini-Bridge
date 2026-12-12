@@ -9,7 +9,7 @@ import time
 import uuid
 
 from PIL import Image as PillowImage
-from playwright.async_api import async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from .network import LoopbackProxy, Origin
 
@@ -17,6 +17,8 @@ MAX_SESSIONS = 4
 IDLE_SECONDS = 180
 REAP_SECONDS = 15
 MAX_IMAGE = 5 * 1024 * 1024
+LAUNCH_TIMEOUT_MS = 15_000
+LAUNCH_ATTEMPTS = 2
 LOGGER = logging.getLogger(__name__)
 
 
@@ -98,6 +100,29 @@ class BrowserPool:
         self.count = 0
         self.reaper = None
 
+    @staticmethod
+    async def _launch_browser(playwright, address):
+        binary = os.environ.get("GEMINI_BRIDGE_WEB_BROWSER_BIN")
+        options = {
+            "executable_path": binary or None,
+            "headless": True,
+            "chromium_sandbox": True,
+            "proxy": {"server": address, "bypass": "<-loopback>"},
+            "args": [
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
+            "timeout": LAUNCH_TIMEOUT_MS,
+        }
+        for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+            try:
+                return await playwright.chromium.launch(**options)
+            except (TimeoutError, PlaywrightTimeoutError):
+                if attempt >= LAUNCH_ATTEMPTS:
+                    raise
+                LOGGER.warning("Chromium launch timed out on attempt %d/%d; retrying once.", attempt, LAUNCH_ATTEMPTS)
+
     async def create(self, origin, cid, project, authorized, width, height, color_scheme):
         if self.count >= MAX_SESSIONS:
             raise ValueError("Too many local preview sessions. Close a session and retry.")
@@ -109,17 +134,7 @@ class BrowserPool:
                 resources.push_async_callback(proxy.close)
                 address = await proxy.start()
                 playwright = await resources.enter_async_context(async_playwright())
-                binary = os.environ.get("GEMINI_BRIDGE_WEB_BROWSER_BIN")
-                browser = await playwright.chromium.launch(
-                    executable_path=binary or None, headless=True, chromium_sandbox=True,
-                    proxy={"server": address, "bypass": "<-loopback>"},
-                    args=[
-                        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                        "--disable-quic",
-                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    ],
-                    timeout=15_000,
-                )
+                browser = await self._launch_browser(playwright, address)
                 resources.push_async_callback(browser.close)
                 context = await browser.new_context(
                     viewport={"width": width, "height": height}, device_scale_factor=1,

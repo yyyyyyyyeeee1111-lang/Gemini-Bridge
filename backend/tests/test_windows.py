@@ -48,6 +48,39 @@ class WindowsPolicies(unittest.TestCase):
                 self.assertTrue(Path(data["path"]).is_file())
                 self.assertIn("allowed_extensions" if family == "firefox" else "allowed_origins", data)
 
+    def test_trash_signature_ignores_windows_ctime_drift(self):
+        from types import SimpleNamespace
+        from gemini_bridge import project_trash
+
+        fstat_like = SimpleNamespace(st_dev=1, st_ino=2, st_size=10, st_mtime_ns=200, st_ctime_ns=200)
+        lstat_like = SimpleNamespace(st_dev=1, st_ino=2, st_size=10, st_mtime_ns=200, st_ctime_ns=100)
+        mutated = SimpleNamespace(st_dev=1, st_ino=2, st_size=10, st_mtime_ns=201, st_ctime_ns=201)
+        with patch.object(project_trash.os, "name", "nt"):
+            self.assertEqual(project_trash.signature(fstat_like), project_trash.signature(lstat_like))
+            self.assertNotEqual(project_trash.signature(fstat_like), project_trash.signature(mutated))
+        with patch.object(project_trash.os, "name", "posix"):
+            self.assertNotEqual(project_trash.signature(fstat_like), project_trash.signature(lstat_like))
+
+    def test_resolve_powershell_prefers_non_store_install(self):
+        from gemini_bridge.windows_jobs import _resolve_powershell
+
+        preferred = os.path.join(r"C:\Program Files", "PowerShell", "7", "pwsh.exe")
+        with patch.dict(os.environ, {"PROGRAMFILES": r"C:\Program Files"}, clear=True), \
+             patch("gemini_bridge.windows_jobs.os.path.isfile", side_effect=lambda p: p == preferred), \
+             patch("gemini_bridge.windows_jobs.shutil.which", return_value=r"C:\WindowsApps\pwsh.exe") as which:
+            self.assertEqual(_resolve_powershell(), preferred)
+            which.assert_not_called()
+
+        with patch.dict(os.environ, {"PROGRAMFILES": r"C:\Program Files"}, clear=True), \
+             patch("gemini_bridge.windows_jobs.os.path.isfile", return_value=False), \
+             patch("gemini_bridge.windows_jobs.shutil.which", side_effect=[r"C:\WindowsApps\pwsh.exe"]):
+            self.assertEqual(_resolve_powershell(), r"C:\WindowsApps\pwsh.exe")
+
+        with patch.dict(os.environ, {"PROGRAMFILES": r"C:\Program Files"}, clear=True), \
+             patch("gemini_bridge.windows_jobs.os.path.isfile", return_value=False), \
+             patch("gemini_bridge.windows_jobs.shutil.which", side_effect=[None, r"C:\Windows\System32\powershell.exe"]):
+            self.assertEqual(_resolve_powershell(), r"C:\Windows\System32\powershell.exe")
+
 
 @unittest.skipUnless(os.name == "nt", "requires Windows")
 class WindowsRuntime(unittest.TestCase):
@@ -93,6 +126,29 @@ class WindowsRuntime(unittest.TestCase):
                     result = await jobs.run("Write-Output '无窗口解释器'", cwd, "connection", "project", 30, False)
                 self.assertEqual(result.exit_code, 0, result.stderr_tail)
                 self.assertIn("无窗口解释器", result.stdout_tail)
+            finally:
+                await jobs.shutdown()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(run(Path(folder)))
+
+    def test_powershell_runs_external_win32_executable(self):
+        from gemini_bridge.command_runtime import CommandJobs
+
+        if shutil.which("git"):
+            command = "git --version"
+            expected = "git version"
+        else:
+            command = "cmd.exe /c echo win32-ok"
+            expected = "win32-ok"
+
+        async def run(cwd):
+            jobs = CommandJobs()
+            try:
+                result = await jobs.run(command, cwd, "connection", "project", 25, False)
+                self.assertEqual(result.exit_code, 0, (result.state, result.stderr_tail))
+                self.assertEqual(result.state, "succeeded", result.stderr_tail)
+                self.assertIn(expected, result.stdout_tail)
             finally:
                 await jobs.shutdown()
 
@@ -193,3 +249,42 @@ class WindowsRuntime(unittest.TestCase):
             self.assertEqual(protected.read_bytes(), b"keep")
             windows_move(source, protected, True)
             self.assertEqual(protected.read_bytes(), b"new")
+
+    def test_delete_file_preview_and_trash_modified_file(self):
+        from gemini_bridge.project_registry import Projects
+        from gemini_bridge.project_trash import ProjectTrash
+
+        trashed = []
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            project_dir = base / "repo"
+            state_dir = base / "state"
+            project_dir.mkdir()
+            state_dir.mkdir()
+            target = project_dir / "edited.txt"
+            target.write_text("v1", encoding="utf-8")
+            time.sleep(0.05)
+            target.write_text("v2-modified", encoding="utf-8")
+
+            config = state_dir / "projects.json"
+            config.write_text(json.dumps({
+                "default": "demo",
+                "projects": {"demo": {"root": str(project_dir), "instructions": [], "tasks": {}}},
+            }), encoding="utf-8")
+            with (
+                patch.object(Path, "home", return_value=base / "fake-home"),
+                patch.dict(os.environ, {"LOCALAPPDATA": str(base / "local"), "APPDATA": str(base / "roaming")}),
+            ):
+                projects = Projects(config, base, state_dir)
+                trash = ProjectTrash(projects, trash=lambda p, parent: trashed.append((p, parent)))
+
+                preview = trash.run("edited.txt", "preview", None, None, None)
+                self.assertEqual(preview["state"], "awaiting_confirmation")
+                result = trash.run("edited.txt", "trash", preview["confirmation_token"], None, None)
+                self.assertEqual(result["state"], "trashed")
+                self.assertEqual(trashed, [(target.resolve(), None)])
+
+                preview2 = trash.run("edited.txt", "preview", None, None, None)
+                target.write_text("v3-changed-after-preview", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    trash.run("edited.txt", "trash", preview2["confirmation_token"], None, None)

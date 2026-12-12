@@ -212,3 +212,44 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failure.exception.code, "unavailable")
             self.assertEqual(com.CoInitializeEx.call_count, 4)
             self.assertEqual(com.CoUninitialize.call_count, 4)
+
+    async def test_workspace_directory_picker_protocol_and_linux_dispatch(self):
+        with patch.object(native_host, "picker_available", return_value=True), patch.object(
+                native_host, "pick_directory", return_value={"path": str(self.workspace), "cancelled": False}) as pick:
+            dash = await self.frame("dashboard.get")
+            self.assertTrue(dash["data"]["capabilities"]["workspacePick"])
+            res = await self.frame("projects.pick", initialPath=str(self.root))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["data"], {"path": str(self.workspace), "cancelled": False})
+            pick.assert_called_once_with(str(self.root), directory=self.state)
+
+        with patch.object(native_host, "picker_available", return_value=False):
+            dash = await self.frame("dashboard.get")
+            self.assertFalse(dash["data"]["capabilities"]["workspacePick"])
+
+        with patch.object(native_host, "pick_directory", return_value={"path": None, "cancelled": True}):
+            res = await self.frame("projects.pick")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["data"], {"path": None, "cancelled": True})
+
+        bad = await self.frame("projects.pick", extra="nope")
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"]["code"], "invalid_request")
+
+        with patch.object(path_reveal.sys, "platform", "linux"), \
+                patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "KDE"}, clear=False), \
+                patch.object(path_reveal.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("kdialog", "zenity") else None), \
+                patch.object(path_reveal.subprocess, "run") as run_proc:
+            self.assertTrue(path_reveal.picker_available())
+            run_proc.return_value = Mock(returncode=0, stdout=str(self.workspace) + "\n")
+            picked = path_reveal.pick_directory(str(self.root))
+            self.assertEqual(picked, {"path": str(self.workspace), "cancelled": False})
+            self.assertEqual(run_proc.call_args.args[0][:3], ["/usr/bin/kdialog", "--getexistingdirectory", str(self.root)])
+
+            run_proc.return_value = Mock(returncode=1, stdout="")
+            self.assertEqual(path_reveal.pick_directory(), {"path": None, "cancelled": True})
+
+            run_proc.return_value = Mock(returncode=2, stdout="")
+            with self.assertRaises(path_reveal.RevealError) as err:
+                path_reveal.pick_directory()
+            self.assertEqual(err.exception.code, "unavailable")
