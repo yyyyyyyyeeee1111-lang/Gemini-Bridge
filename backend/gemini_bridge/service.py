@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -65,7 +66,10 @@ def server_instructions(platform: str | None = None) -> str:
         f"{FILE_CARD_INSTRUCTIONS}\n\n"
         "仅在执行用户当前任务需要时调用本机工具。不要为了等待用户插话、维持会话或监视状态而建立长时间等待，"
         "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
-        "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
+        "用户插话先保存在本机，等下一次正常调用工具时随结果返回。"
+        "例外：仅当当前任务需要等待有限时长的前台命令完成，且 run_command 或审批结果为 state=running 时，"
+        "连续调用 command_status(job_id, wait_seconds=35) 直到命令结束；收到用户转向时先处理新指令。"
+        "对主动指定 background=true 的后台任务或常驻服务，不要轮询到退出。\n\n"
         "工具返回的顶级 `_owner_messages` 或末尾单独的同名消息块按 `from` 区分来源："
         "`owner` 是用户的补充或转向指令，请按最新指令调整后续动作；其他来源署名表示本机脚本或构建任务回执。"
         "若同时包含 `interrupted_by_owner: true`，本次调用已被用户叫停，请先响应新指令。"
@@ -197,7 +201,8 @@ def build_app(
     @mcp.custom_route("/healthz", methods=["GET"])
     async def health(request):
         # The native host reads this nonce from state readable by the local owner only.
-        if request.headers.get("x-gemini-bridge-check") != nonce:
+        check = request.headers.get("x-gemini-bridge-check") or ""
+        if not hmac.compare_digest(check, nonce):
             return PlainTextResponse("ready\n", headers={"Cache-Control": "no-store"})
         return PlainTextResponse("ready\n", headers={
             "Cache-Control": "no-store", "X-Gemini-Bridge-Enforcement": "v1",
@@ -218,7 +223,7 @@ def build_app(
             for operation in (auth.purge_expired, *extensions.cleanup):
                 try:
                     await asyncio.to_thread(operation)
-                except OSError:
+                except (OSError, sqlite3.Error):
                     logging.getLogger(__name__).exception("Periodic cleanup failed")
             await asyncio.sleep(300)
 

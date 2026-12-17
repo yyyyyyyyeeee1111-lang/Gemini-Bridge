@@ -8,9 +8,11 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import subprocess
 
 from .i18n import t
 from .path_reveal import RevealError, resolve_target
+from .settings import drive_roots_allowed, drive_roots_override, is_drive_root
 
 LIMIT = 8192
 NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -28,12 +30,45 @@ def workspace_root(value, guard, protected, *, directory=None):
         raise WorkspaceError("invalid_path", t("workspace.absolute_path", directory=directory))
     try:
         root = guard(value)
-        suitable = root.is_dir() and root != Path(root.anchor) and not Path.home().is_relative_to(root)
+        if root.is_dir() and is_drive_root(root):
+            # Drive roots are rejected by default; the owner must allow whole-disk access in the extension settings first.
+            if drive_roots_allowed(directory):
+                return root
+            raise WorkspaceError("drive_root_disabled", t("workspace.drive_root_disabled", directory=directory))
+        suitable = root.is_dir() and not Path.home().is_relative_to(root)
         if suitable and not any(p.is_relative_to(root) for p in protected):
             return root
+    except WorkspaceError:
+        raise
     except (OSError, ValueError, RuntimeError):
         pass
     raise WorkspaceError("invalid_path", t("workspace.unsuitable_directory", directory=directory))
+
+
+def workspace_name(root):
+    if is_drive_root(root):
+        return "drive-" + root.drive[0].upper() if root.drive else "root"
+    return re.sub(r"[^a-zA-Z0-9_-]+", "-", root.name).strip("-")
+
+
+def registered_workspace(root, entries, guard, *, directory, replacing=None):
+    """Return an exact registration; reject a second owner for a linked checkout."""
+    roots = {guard(spec["root"]): name for name, spec in entries.items() if name != replacing}
+    if root in roots:
+        return roots[root]
+    # Every checkout (including one with a .git file) lists the entire worktree
+    # group. Do not ask Git about plain subdirectories: it would find a parent repo.
+    if roots and (root / ".git").exists():
+        from .project_registry import git_checkouts
+        try:
+            checkouts = git_checkouts(root, guard)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkspaceError("invalid_path", t("workspace.unsuitable_directory", directory=directory)) from exc
+        for checkout in checkouts:
+            if checkout in roots:
+                message = t("desktop.workspace_overlap", directory=directory, name=roots[checkout])
+                raise WorkspaceError("project_conflict", message)
+    return None
 
 
 def revoke_workspace_access(store, db, project_id):
@@ -105,7 +140,9 @@ class WorkspaceAdmin:
     async def listen(self):
         server = await asyncio.start_server(self._handle, "127.0.0.1", 0, limit=LIMIT + 256)
         async with server:
-            endpoint = {"port": server.sockets[0].getsockname()[1], "key": self.key}
+            # A browser-launched native host need not inherit the service's environment.
+            endpoint = {"port": server.sockets[0].getsockname()[1], "key": self.key,
+                        "driveRootsOverride": drive_roots_override()}
             with self.store.tx() as db:
                 self._update_catalog(db, workspaceEndpoint=endpoint, revealSupported=True,
                                      fileCardsSupported=self.file_cards is not None)
@@ -215,22 +252,14 @@ class WorkspaceAdmin:
         root = workspace_root(path, self.projects.guard, self.projects.protected, directory=self.directory)
         current = self.projects.config
         entries = dict(current["projects"])
-        existing = next((k for k,v in entries.items() if Path(v["root"]) == root), None)
+        existing = registered_workspace(root, entries, self.projects.guard, directory=self.directory)
         if existing:
             name = existing
         else:
-            name = name or re.sub(r"[^a-zA-Z0-9_-]+", "-", root.name).strip("-")[:64]
+            name = name or workspace_name(root)[:64]
             name = name or "project-" + hashlib.sha256(str(root).encode()).hexdigest()[:8]
             if len(entries) >= 64 or name in entries:
                 raise WorkspaceError("project_conflict", t("workspace.id_conflict", directory=self.directory))
-            def checkouts(directory):
-                trees = self.projects.checkouts(directory) if (directory / ".git").exists() else ()
-                return {directory, *trees}
-            new_roots = checkouts(root)
-            for entry in entries.values():
-                old_roots = checkouts(Path(entry["root"]))
-                if any(a.is_relative_to(b) or b.is_relative_to(a) for a in new_roots for b in old_roots):
-                    raise WorkspaceError("project_conflict", t("workspace.overlap", directory=self.directory))
             entries[name] = {"root": str(root), "instructions": [], "tasks": {}}
         default = name if make_default or current["default"] is None else current["default"]
 

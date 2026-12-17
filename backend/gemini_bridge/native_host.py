@@ -4,12 +4,16 @@ import http.client
 import json
 import sqlite3
 import struct
+import subprocess
 import sys
 
 from . import __version__
 from .control_store import Problem, Store
 from .i18n import save_ui_lang_pref, t, ui_language_payload
-from .settings import read_json, state_dir
+from .settings import (
+    drive_roots_allowed, drive_roots_override, is_drive_root, read_json, set_drive_roots_allowed, state_dir,
+    stored_drive_roots_allowed,
+)
 
 from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
 from .path_reveal import RevealError, desktop_available, pick_directory, picker_available, show_target
@@ -38,13 +42,30 @@ def health(directory):
     return None, {}
 
 
-def dashboard(directory, store, instance, service):
+def _drive_roots_status(directory, endpoint=None, *, allowed=None):
+    override = drive_roots_override()
+    if endpoint and "driveRootsOverride" in endpoint:
+        # The service enforces its own environment. If only the host is
+        # locked, show the service's effective disk setting without writing.
+        if endpoint["driveRootsOverride"] is None and override is not None:
+            return {"driveRootsAllowed": stored_drive_roots_allowed(directory), "driveRootsLocked": True}
+        override = endpoint["driveRootsOverride"]
+    if override is not None:
+        return {"driveRootsAllowed": override is True, "driveRootsLocked": True}
+    if allowed is not None:
+        set_drive_roots_allowed(directory, allowed)
+    return {"driveRootsAllowed": drive_roots_allowed(directory), "driveRootsLocked": False}
+
+
+def dashboard(directory, store, instance, service, chat_path=None):
     projects, registry, plugins = [], "ready", []
     capabilities = {}
+    drive_status = None
     try:
         data = (
             store.catalog(instance) if store else read_json(directory / "projects.json", {"projects": {}, "default": None})
         )
+        drive_status = _drive_roots_status(directory, data.get("workspaceEndpoint") if store else None)
         capabilities = dict(data.get("capabilities", {}), workspaceAdd=bool(data.get("workspaceEndpoint")),
                             workspacePick=bool(data.get("workspaceEndpoint")) and picker_available(),
                             workspaceRemove=bool(data.get("workspaceEndpoint")),
@@ -52,21 +73,23 @@ def dashboard(directory, store, instance, service):
                             fileCards=bool(data.get("fileCardsSupported")) and desktop_available()) if store else {}
         plugins = data.get("plugins", []) if store else []
         for name, p in list(data["projects"].items())[:64]:
-            projects.append(
-                {
-                    "id": name,
-                    "path": p["root"],
-                    "tasks": list(p["tasks"])[:32],
-                    "isDefault": name == data.get("default"),
-                }
-            )
+            item = {
+                "id": name,
+                "path": p["root"],
+                "tasks": list(p["tasks"])[:32],
+                "isDefault": name == data.get("default"),
+            }
+            if not drive_status["driveRootsAllowed"] and is_drive_root(p["root"]):
+                item["driveRootDisabled"] = True
+            projects.append(item)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         projects, registry = [], "unavailable"
     if store:
         capabilities["ownerNoteScopes"] = True
     capabilities["uiLanguage"] = True
     summary = store.dashboard(instance) if store else {
-        "connections": [], "policies": [], "pendingCount": 0, "activeCalls": [], "lastToolCall": None,
+        "connections": [], "policies": [], "pendingCount": 0, "activeApprovalScopes": [],
+        "activeCalls": [], "lastToolCall": None,
     }
     if capabilities.get("command"):
         for row in summary["policies"]:
@@ -78,11 +101,12 @@ def dashboard(directory, store, instance, service):
         "registry": registry,
         "enforcement": "active" if store else "not_installed",
         "mode": "local",
+        **(drive_status or _drive_roots_status(directory)),
         "plugins": plugins,
         "capabilities": capabilities,
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
-        "chatSessions": store.list_chat_sessions(instance) if store else [],
+        "chatSessions": store.list_chat_sessions(instance, chat_path=chat_path) if store else [],
         **summary,
     }
 
@@ -111,10 +135,14 @@ def dispatch(request, directory=None):
             "session.mode": {"cid", "path", "mode"},
             "session.project": {"cid", "path", "project"},
             "prefs.setLanguage": {"lang"},
+            "notify.send": {"title", "message"},
+            "access.setDriveRoots": {"allowed"},
         }
         op = request.get("op")
         if not isinstance(op, str) or op not in fields:
             return error("unsupported", t("native.unsupported", directory=directory))
+        if op == "dashboard.get" and "chatPath" in request:
+            fields[op].add("chatPath")
         if op == "path.reveal" and "projectId" in request:
             fields[op].add("projectId")
         if op == "projects.pick" and "initialPath" in request:
@@ -129,17 +157,27 @@ def dispatch(request, directory=None):
             fields[op] = {"cursor"}
         if request.keys() != fields[op] | {"v", "op"}:
             return error("invalid_request", t("native.invalid_fields", directory=directory))
+        if op == "notify.send":
+            return {"v": 1, "ok": True, "data": _send_desktop_notification(request["title"], request["message"])}
         instance, service = health(directory)
         path = directory / "control.sqlite3"
         store = Store(path, note_instance=instance) if instance and path.is_file() else None
         if op == "dashboard.get":
-            data = dashboard(directory, store, instance, service)
+            chat_path = request.get("chatPath")
+            if "chatPath" in request and (not isinstance(chat_path, str) or not chat_path.startswith("/")):
+                return error("invalid_request", t("native.invalid_fields", directory=directory))
+            data = dashboard(directory, store, instance, service, chat_path=chat_path)
         elif op == "prefs.setLanguage":
             try:
                 save_ui_lang_pref(directory, request["lang"])
             except ValueError as exc:
                 return error("invalid_request", str(exc))
             data = {"uiLanguage": ui_language_payload(directory)}
+        elif op == "access.setDriveRoots":
+            if type(request["allowed"]) is not bool:
+                return error("invalid_request", t("native.invalid_fields", directory=directory))
+            endpoint = store.catalog(instance).get("workspaceEndpoint") if store else None
+            data = _drive_roots_status(directory, endpoint, allowed=request["allowed"])
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))
         elif op == "session.ticket":
@@ -212,6 +250,25 @@ def dispatch(request, directory=None):
         return error("invalid_request", t("native.invalid_data", directory=directory))
     except (OSError, sqlite3.Error):
         return error("unavailable", t("native.control_unavailable", directory=directory))
+
+
+def _send_desktop_notification(title, message):
+    if not isinstance(title, str) or not isinstance(message, str):
+        raise Problem("invalid_request", "Notification title and message must be strings.")
+    clean_title = " ".join(title.split())[:120] or "Gemini Bridge"
+    clean_message = " ".join(message.split())[:300]
+    if sys.platform != "darwin":
+        return {"sent": False, "backend": "unsupported"}
+    script = 'display notification (item 2 of argv) with title (item 1 of argv)'
+    try:
+        subprocess.run(
+            ["/usr/bin/osascript", "-e", "on run argv", "-e", script, "-e", "end run", clean_title, clean_message],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=3, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"sent": False, "backend": "osascript_failed"}
+    return {"sent": True, "backend": "osascript"}
 
 
 def error(code, message):

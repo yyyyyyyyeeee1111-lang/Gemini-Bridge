@@ -27,6 +27,17 @@ from .platform_files import check_reparse, open_read, pin_parents, set_file_mode
 
 path_bindings = contextvars.ContextVar("bridge_path_bindings", default=None)
 before_publish = contextvars.ContextVar("bridge_before_publish", default=None)
+# Per-call snapshot, propagated to worker threads by asyncio.to_thread.
+excluded_roots = contextvars.ContextVar("bridge_excluded_roots", default=())
+
+
+def excluded(path):
+    return any(path.is_relative_to(root) for root in excluded_roots.get())
+
+
+def git_exclusions(checkout):
+    return [":(exclude,literal)" + root.relative_to(checkout).as_posix()
+            for root in excluded_roots.get() if root.is_relative_to(checkout)]
 
 READ_SIZE = 64 * 1024
 MAX_READ_BYTES = 1024 * 1024
@@ -210,7 +221,9 @@ def add_file_tools(
     @mcp.tool(annotations=read_only)
     def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
         """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
-        default_path = projects.select()[2] if projects else (home if root is None or root == Path("/") else root)
+        # Describing an explicit project must not open a disabled/offline default drive.
+        default_path = (projects.config["projects"][projects.config["default"]]["root"] if projects
+                        else home if root is None or root == Path("/") else root)
         result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
                   "tools": "Files, project editing, registered tasks, and Git. Use read_image to view project images."}
         if projects is not None:
@@ -238,7 +251,8 @@ def add_file_tools(
         """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Use next_offset to page."""
         folder = get_path(path)
         with pin_parents(folder, include_leaf=True), os.scandir(folder) as entries:
-            page = sorted(entries, key=lambda entry: entry.name)[offset:offset + limit + 1]
+            visible = (entry for entry in entries if not excluded(folder / entry.name))
+            page = sorted(visible, key=lambda entry: entry.name)[offset:offset + limit + 1]
         listing = []
         for entry in page[:limit]:
             info = entry.stat(follow_symlinks=False)

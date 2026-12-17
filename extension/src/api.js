@@ -117,7 +117,24 @@ async function request(op, fields = {}) {
   return reply.data;
 }
 
-export const getDashboard = () => request("dashboard.get");
+let supportsDashboardChatPath = true;
+export async function getDashboard(options = null) {
+  const chatPath =
+    typeof options === "string"
+      ? options
+      : typeof options?.chatPath === "string"
+        ? options.chatPath
+        : "";
+  if (chatPath && supportsDashboardChatPath) {
+    try {
+      return await request("dashboard.get", { chatPath });
+    } catch (error) {
+      if (error?.code !== "invalid_request") throw error;
+      supportsDashboardChatPath = false;
+    }
+  }
+  return request("dashboard.get");
+}
 
 export const saveProjectPolicy = (projectId, policy, revision) =>
   request("policy.save", { projectId, policy, revision });
@@ -150,6 +167,9 @@ export const pickWorkspaceDirectory = (initialPath = "") =>
 
 export const addWorkspace = (path, name = "", makeDefault = false) =>
   request("projects.add", { path, name, makeDefault });
+
+export const setDriveRoots = (allowed) =>
+  request("access.setDriveRoots", { allowed: Boolean(allowed) });
 
 export async function removeWorkspace(projectId) {
   const pid = String(projectId ?? "").trim();
@@ -194,6 +214,9 @@ export const setSessionProject = (cid, path, project) =>
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });
 
+export const sendDesktopNotification = (title, message) =>
+  request("notify.send", { title: String(title ?? ""), message: String(message ?? "") });
+
 // 以下为独立桌面伴侣专属桥接调用（浏览器扩展环境不使用）
 export async function getDesktopInfo() {
   const api = await waitForDesktopApi();
@@ -208,6 +231,11 @@ export async function approveLink(rawCode) {
 export async function pickFolderAndAdd() {
   const api = await waitForDesktopApi();
   return api.pick_folder_and_add();
+}
+
+export async function addDesktopFolder(path) {
+  const api = await waitForDesktopApi();
+  return api.add_folder_path(path);
 }
 
 export async function copyDesktopText(text) {

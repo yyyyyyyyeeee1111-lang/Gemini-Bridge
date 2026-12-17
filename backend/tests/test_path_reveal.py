@@ -23,6 +23,12 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        if os.name == "nt":
+            self.enterContext(patch.object(Path, "home", return_value=self.root / "_fake_home"))
+            self.enterContext(patch.dict(os.environ, {
+                "LOCALAPPDATA": str(self.root / "_local"),
+                "APPDATA": str(self.root / "_roaming"),
+            }))
         self.workspace = self.root / "demo"
         self.workspace.mkdir()
         self.state = self.root / "state"
@@ -75,6 +81,22 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.admin.account_access = lambda: True
             self.assertTrue((await self.frame("path.reveal",path=str(self.outside)))["ok"])
             self.assertEqual((await self.frame("path.reveal",path=str(self.state)))["error"]["code"], "invalid_path")
+
+    async def test_disabled_drive_does_not_expand_reveal_to_other_folders(self):
+        self.admin.projects.config["projects"]["disk"] = {"root": self.root.anchor}
+        with patch.dict(os.environ, GEMINI_BRIDGE_ALLOW_DRIVE_ROOTS="0"):
+            with self.assertRaises(path_reveal.RevealError):
+                self.admin.resolve_reveal({"path": str(self.outside)})
+            target = self.admin.resolve_reveal({"path": str(self.file)})
+            self.assertEqual(target["path"], str(self.file))
+
+    async def test_agent_file_card_requires_matching_agent_path(self):
+        output = {"path": str(self.file)}
+        self.cards.publish("read_file", output, {"path": "/u/2/agent"})
+        ref = output["file_cards"][0]["fileRef"]
+        self.assertEqual(self.cards.path_for(ref, "/u/2/agent"), str(self.file))
+        for other in ("/agent", "/u/1/agent", "/u/2/app/agent"):
+            self.assertIsNone(self.cards.path_for(ref, other))
 
     async def test_file_cards_require_tool_reference_and_matching_chat(self):
         chat = {"path": "/app/test-chat"}
@@ -253,3 +275,24 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(path_reveal.RevealError) as err:
                 path_reveal.pick_directory()
             self.assertEqual(err.exception.code, "unavailable")
+
+    async def test_native_notify_send_uses_osascript_on_darwin(self):
+        with patch.object(native_host.sys, "platform", "darwin"), \
+                patch.object(native_host.subprocess, "run") as launch:
+            res = await self.frame("notify.send", title="Gemini 回复已完成", message='对话 "demo" 完成')
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["data"], {"sent": True, "backend": "osascript"})
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[0], "/usr/bin/osascript")
+            self.assertNotIn("sound name", " ".join(argv))
+            self.assertEqual(argv[-2:], ["Gemini 回复已完成", '对话 "demo" 完成'])
+            self.assertTrue(launch.call_args.kwargs["check"])
+            for failure in (native_host.subprocess.CalledProcessError(1, "osascript"),
+                            native_host.subprocess.TimeoutExpired("osascript", 3)):
+                launch.side_effect = failure
+                res = await self.frame("notify.send", title="Gemini", message="Done")
+                self.assertEqual(res["data"], {"sent": False, "backend": "osascript_failed"})
+        with patch.object(native_host.sys, "platform", "linux"):
+            res = await self.frame("notify.send", title="Gemini", message="Done")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["data"], {"sent": False, "backend": "unsupported"})

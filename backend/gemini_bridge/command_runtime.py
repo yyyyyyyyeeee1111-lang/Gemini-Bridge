@@ -1,6 +1,7 @@
 """Run owner-approved local development commands and track their process sessions."""
 import asyncio
 from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -24,6 +25,10 @@ ACTIONS = {"run_command", "command_status", "stop_command"}
 MAX_ACTIVE = 6
 MAX_HISTORY = 48
 LOG_LIMIT = 64_000
+FOREGROUND_WAIT_CAP = 20.0
+STATUS_WAIT_MAX = 35.0
+WINDOWS_TERMINATE_TIMEOUT = 3.0
+WINDOWS_DRAIN_TIMEOUT = 1.5
 
 
 async def signal_tree(pid, sig):
@@ -83,6 +88,7 @@ class CommandJobs:
     def __init__(self):
         self.jobs = OrderedDict()
         self.starting = 0
+        self._watch_tasks = set()
 
     def lookup(self, job_id, cid):
         job = self.jobs.get(job_id)
@@ -128,7 +134,9 @@ class CommandJobs:
                         raise
                     job = Job(uuid.uuid4().hex, cid, project, cwd, proc, windows_job=handle)
                     self.jobs[job.id] = job
-                    asyncio.create_task(self.watch(job))
+                    watch_task = asyncio.create_task(self.watch(job))
+                    self._watch_tasks.add(watch_task)
+                    watch_task.add_done_callback(self._watch_tasks.discard)
                     if bind_job:
                         try:
                             bind_job(lambda: self.stop(job, "interrupted"), lambda: job.result(1).state)
@@ -160,9 +168,15 @@ class CommandJobs:
                 await asyncio.sleep(.05)
             if job.windows_job is not None:
                 job.windows_job.terminate()
-                while job.windows_job.active_processes():
+                deadline = time.monotonic() + WINDOWS_TERMINATE_TIMEOUT
+                while job.windows_job.active_processes() and time.monotonic() < deadline:
                     await asyncio.sleep(.03)
-                await drains
+                try:
+                    await asyncio.wait_for(drains, WINDOWS_DRAIN_TIMEOUT)
+                except TimeoutError:
+                    drains.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await drains
                 return
             await signal_tree(job.proc.pid, signal.SIGTERM)
             try:
@@ -185,6 +199,10 @@ class CommandJobs:
             job.stop_reason = "failed"
             job.stderr.extend(str(exc).encode("utf-8", "replace"))
         finally:
+            if not drains.done():
+                drains.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await drains
             if job.windows_job is not None:
                 job.windows_job.close()
             job.finished = time.monotonic()
@@ -233,10 +251,11 @@ def register_commands(ctx):
         command = arguments["command"]
         if not command.strip() or "\0" in command:
             raise ValueError("Provide a non-empty shell command without NUL characters.")
-        project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
+        _, _, checkout = resolver.select(arguments["project"], arguments["worktree"])
         cwd = resolver.projects.path(checkout, arguments["cwd"])
-        if not cwd.is_dir() or resolver.owner(cwd) != project:
+        if not cwd.is_dir():
             raise PermissionError("Command working directory must belong to the registered project.")
+        project = resolver.owner(cwd)
         return Scope(project, ("command",), [str(cwd)], f"{action} · {cwd}"[:1800],
                      command_prefix=command_prefix(command), impact_key="approval.impact.run_command",
                      impact_args={"cwd": str(cwd)})
@@ -245,21 +264,40 @@ def register_commands(ctx):
     async def run_command(command: Annotated[str, Field(min_length=1, max_length=4000)],
                           cwd: str = ".",
                           timeout_seconds: Annotated[float, Field(
-                              gt=0, le=1800, description="Foreground wait in seconds. For long tests, request up to 1800 (30 minutes)."
-                          )] = 60,
+                              gt=0, le=1800,
+                              description=(
+                                  "Foreground wait in seconds (capped at 20s before handing off to "
+                                  "command_status so MCP clients do not time out). Larger values are "
+                                  "accepted for backwards compatibility and clamped to 20s."
+                              ),
+                          )] = FOREGROUND_WAIT_CAP,
                           background: bool = False, project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server. If it outlives the foreground wait, use command_status or stop_command with job_id."""
+        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Foreground wait is capped at 20 seconds because the Gemini MCP client aborts near 60-90s. Use background=true for dev servers or intentionally detached jobs; do not poll those until exit. For finite foreground jobs still running after handoff, call command_status(job_id, wait_seconds=35) until finished or redirected by the owner. Use stop_command to abort."""
+        # The Gemini Web MCP client aborts a single request between 60 and 90 seconds
+        # (a 90-second response was dropped client-side), so hand off early: return
+        # job_id first, then let command_status short-polling carry the wait.
+        timeout_seconds = min(timeout_seconds, FOREGROUND_WAIT_CAP)
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
                               prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000) -> CommandResult:
-        """Read the last stdout and stderr, status and exit code of your command."""
+    async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
+                             wait_seconds: Annotated[float, Field(ge=0, le=STATUS_WAIT_MAX)] = 0) -> CommandResult:
+        """Read the last stdout and stderr, status and exit code of your command. wait_seconds (0-35) keeps this call open until the command finishes or the wait elapses; steering messages also end the wait without stopping the command. Repeat only for finite foreground jobs whose result is still needed."""
         cid, _, _ = ctx.current_call()
-        return jobs.lookup(job_id, cid).result(tail_bytes)
+        job = jobs.lookup(job_id, cid)
+        if wait_seconds and not job.done.is_set():
+            pending_steer = getattr(ctx.mcp.permissions, "pending_steer", None)
+            with anyio.move_on_after(wait_seconds):
+                while not job.done.is_set():
+                    if pending_steer and pending_steer(cid):
+                        break
+                    with anyio.move_on_after(0.25):
+                        await job.done.wait()
+        return job.result(tail_bytes)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def stop_command(job_id: str) -> CommandResult:

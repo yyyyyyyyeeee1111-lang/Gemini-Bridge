@@ -1,6 +1,7 @@
 """Tool execution summaries and per-resolution worktree freshness."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -29,6 +30,12 @@ class ToolSummaryTests(unittest.IsolatedAsyncioTestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
+        if os.name == "nt":
+            self.enterContext(patch.object(Path, "home", return_value=root / "_fake_home"))
+            self.enterContext(patch.dict(os.environ, {
+                "LOCALAPPDATA": str(root / "_local"),
+                "APPDATA": str(root / "_roaming"),
+            }))
         self.bridge = root / "bridge"
         self.bridge.mkdir()
         project = root / "project"
@@ -100,6 +107,7 @@ class ToolSummaryTests(unittest.IsolatedAsyncioTestCase):
             (await self.engine.call(self.cid, "approval_status", {"id": aid}))["status"], "pending",
         )
         self.assertEqual(self.dashboard()["pendingCount"], 1)
+        self.assertEqual(self.dashboard()["activeApprovalScopes"], [{"connectionId": self.cid, "sessionPath": None}])
         self.assertEqual(self.dashboard()["activeCalls"], [])
         self.assertIsNone(self.dashboard()["lastToolCall"])
         self.engine.store.decide(aid, "allow_once", instance=self.auth.issuer)
@@ -147,6 +155,23 @@ class ToolSummaryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await second
         self.assert_finished(pending, "interrupted")
+
+    async def test_approval_scope_follows_draft_and_clears_after_decision(self):
+        store, instance = self.engine.store, self.auth.issuer
+        draft = f"draft:{uuid4()}"
+        token = store.chat_ticket(instance, self.cid, draft)["sessionToken"]
+        queued = await self.engine.call(self.cid, "write_file", {
+            "path": str(self.file), "content": "updated", "session_id": token,
+        })
+        aid = queued.structuredContent["id"]
+        self.assertEqual(self.dashboard()["activeApprovalScopes"], [{"connectionId": self.cid, "sessionPath": draft}])
+        self.assertEqual(store.dashboard("other")["activeApprovalScopes"], [])
+        store.chat_ticket(instance, self.cid, "/app/new", token)
+        store.decide(aid, "allow_once", instance=instance)
+        self.assertEqual(self.dashboard()["pendingCount"], 0)
+        self.assertEqual(self.dashboard()["activeApprovalScopes"], [{"connectionId": self.cid, "sessionPath": "/app/new"}])
+        store.decide(aid, "cancel", instance=instance)
+        self.assertEqual(self.dashboard()["activeApprovalScopes"], [])
 
     async def test_draft_promotion_carries_active_and_finished_calls_to_the_chat(self):
         store, instance = self.engine.store, self.auth.issuer
@@ -252,6 +277,12 @@ class WorktreeResolutionTests(unittest.TestCase):
     def test_batch_checks_each_repository_once_and_reloads_removed_worktree(self):
         with TemporaryDirectory() as name:
             root = Path(name)
+            if os.name == "nt":
+                self.enterContext(patch.object(Path, "home", return_value=root / "_fake_home"))
+                self.enterContext(patch.dict(os.environ, {
+                    "LOCALAPPDATA": str(root / "_local"),
+                    "APPDATA": str(root / "_roaming"),
+                }))
             bridge = root / "bridge"
             bridge.mkdir()
             registered = {}

@@ -21,6 +21,7 @@ import {
   rotateSecretUrl,
   saveProjectPolicy,
   setAlwaysOnTop,
+  setDriveRoots,
   setLanguage,
   setPreviewScenario,
   startDesktopService,
@@ -41,6 +42,7 @@ import {
   formatRemaining,
   renderActivityPanel,
   renderApprovalsPanel,
+  renderDesktopStopButton,
   renderOverviewPanel,
   renderPermissionsPanel,
 } from "./renderers.js";
@@ -49,7 +51,6 @@ const $ = (id) => document.getElementById(id);
 
 const TABS = ["approvals", "permissions", "overview", "activity"];
 const THEME_CYCLE = ["auto", "light", "dark"];
-const THEME_LABELS = { auto: "自动", light: "浅色", dark: "深色" };
 const LANG_CYCLE = ["auto", "en", "zh-CN"];
 
 function renderLangButton() {
@@ -91,6 +92,8 @@ const state = {
   removingProjectConfirmId: null,
   removingProjectId: null,
   moreSettingsOpen: false,
+  driveRootsConfirm: false,
+  driveRootsSaving: false,
   riskConfirm: null,
   policyDraft: null,
   policyBaseline: null,
@@ -125,6 +128,10 @@ let pollTimer = null;
 let liveSyncTimer = null;
 let countdownTimer = null;
 let toastTimer = null;
+let refreshSeq = 0;
+let queuedRefresh = null;
+let queuedRefreshPromise = null;
+let queuedRefreshResolve = null;
 
 function showToast(message, tone = "info") {
   const toast = $("toast");
@@ -378,6 +385,10 @@ function setActiveTab(tabName, moveFocus = false) {
   if (!TABS.includes(tabName)) return;
   const prevTab = state.activeTab;
   state.activeTab = tabName;
+  if (prevTab !== tabName && state.driveRootsConfirm) {
+    state.driveRootsConfirm = false;
+    renderOverviewPanel($("panel-overview"), state, handlers);
+  }
   if (prevTab !== tabName && (prevTab === "permissions" || tabName === "permissions")) {
     state.moreSettingsOpen = false;
     state.riskConfirm = null;
@@ -401,20 +412,9 @@ function ensureRunningPoll() {
   const hasRunning = state.approvals.some((item) => item.status === "running");
   if (hasRunning && !pollTimer) {
     pollTimer = setInterval(async () => {
+      if (document.hidden || state.loading) return;
       try {
-        const [appRes, actRes, dash] = await Promise.all([
-          listApprovals(),
-          listActivity(null),
-          getDashboard(),
-        ]);
-        state.dashboard = dash;
-        state.approvals = appRes.items;
-        state.approvalsUnsupported = Boolean(appRes.unsupported);
-        state.activities = actRes.items;
-        state.activityNextCursor = actRes.nextCursor;
-        state.activityUnsupported = Boolean(actRes.unsupported);
-        syncPolicySelection(false);
-        renderAll();
+        await refreshAll(false, true);
         if (!state.approvals.some((item) => item.status === "running")) {
           clearInterval(pollTimer);
           pollTimer = null;
@@ -568,6 +568,29 @@ const handlers = {
     state.policySaveCode = null;
     updateDirtyFlag();
     renderPermissionsPanel($("panel-permissions"), state, handlers);
+  },
+
+  async onSetDriveRoots(next) {
+    if (state.driveRootsSaving || state.dashboard?.driveRootsLocked) return false;
+    state.driveRootsSaving = true;
+    renderOverviewPanel($("panel-overview"), state, handlers);
+    try {
+      const result = await setDriveRoots(next);
+      state.driveRootsConfirm = false;
+      await refreshAll(false);
+      if (result?.driveRootsAllowed !== next || state.dashboard?.driveRootsAllowed !== next) {
+        throw new Error(t(result?.driveRootsLocked || state.dashboard?.driveRootsLocked
+          ? "overlay.driveRootsLocked" : "overlay.driveRootsToggleFailed"));
+      }
+      showToast(t(next ? "overlay.driveRootsEnabledToast" : "overlay.driveRootsDisabledToast"));
+      return true;
+    } catch (error) {
+      showToast(error?.message || t("overlay.driveRootsToggleFailed"), "error");
+      return false;
+    } finally {
+      state.driveRootsSaving = false;
+      renderOverviewPanel($("panel-overview"), state, handlers);
+    }
   },
 
   onToggleMoreSettings() {
@@ -757,7 +780,7 @@ const handlers = {
     state.noteSubmitting = true;
     renderApprovalsPanel($("panel-approvals"), state, handlers);
     try {
-      await enqueueNote(text, state.noteMode, state.noteCid || "*");
+      await enqueueNote(text, state.noteMode, state.noteCid || "*", { scope: "global" });
       state.noteDraft = "";
       showToast(state.noteMode === "steer" ? t("panel.noteSteerSent") : t("panel.noteQueued"));
       await refreshAll(false, true);
@@ -836,14 +859,6 @@ function focusCheckedRadio(key) {
   checked?.focus();
 }
 
-const LIFECYCLE_LABELS = {
-  stopped: "已停止",
-  starting: "启动中…",
-  running: "运行中",
-  stopping: "停止中…",
-  error: "启动失败",
-};
-
 function syncDesktopFormFromInfo(info, force = false) {
   if (!info?.prefs) return;
   if (state.desktopFormInitialized && state.desktopFormDirty && !force) return;
@@ -881,10 +896,15 @@ function readDesktopFormConfig() {
 function renderDesktopBar() {
   const bar = $("desktop-bar");
   const pinBtn = $("pin-toggle");
+  const tunnelWarnEl = $("desktop-tunnel-warning");
   if (!bar) return;
   if (!IS_DESKTOP) {
     bar.hidden = true;
     if (pinBtn) pinBtn.hidden = true;
+    if (tunnelWarnEl) {
+      tunnelWarnEl.hidden = true;
+      tunnelWarnEl.textContent = "";
+    }
     return;
   }
   bar.hidden = false;
@@ -1033,21 +1053,20 @@ function renderDesktopBar() {
       hintEl.textContent = "";
     }
   }
+  if (tunnelWarnEl) {
+    const tunnelWarning = String(info?.tunnelWarning ?? "").trim();
+    if (tunnelWarning) {
+      tunnelWarnEl.textContent = tunnelWarning;
+      tunnelWarnEl.hidden = false;
+    } else {
+      tunnelWarnEl.textContent = "";
+      tunnelWarnEl.hidden = true;
+    }
+  }
   if (skillBtn) {
     skillBtn.hidden = !info?.skillDir;
   }
-  if (stopBtn) {
-    const activeCalls = state.dashboard?.activeCalls ?? [];
-    const runningCall = activeCalls.find((c) => c?.id);
-    if (runningCall) {
-      stopBtn.hidden = false;
-      stopBtn.dataset.callId = runningCall.id;
-      stopBtn.textContent = t("desktop.stopCallCount", { count: activeCalls.length });
-    } else {
-      stopBtn.hidden = true;
-      delete stopBtn.dataset.callId;
-    }
-  }
+  if (stopBtn) renderDesktopStopButton(stopBtn, state.dashboard?.activeCalls ?? []);
 }
 
 function renderAll() {
@@ -1077,7 +1096,19 @@ function renderAll() {
 }
 
 async function refreshAll(resetDraft = false, silent = false) {
-  if (state.loading) return;
+  if (state.loading) {
+    queuedRefresh = {
+      resetDraft: Boolean(queuedRefresh?.resetDraft || resetDraft),
+      silent: queuedRefresh ? Boolean(queuedRefresh.silent && silent) : Boolean(silent),
+    };
+    if (!queuedRefreshPromise) {
+      queuedRefreshPromise = new Promise((resolve) => {
+        queuedRefreshResolve = resolve;
+      });
+    }
+    return queuedRefreshPromise;
+  }
+  const seq = ++refreshSeq;
   state.loading = true;
   if (!silent) {
     $("refresh-btn").disabled = true;
@@ -1090,6 +1121,7 @@ async function refreshAll(resetDraft = false, silent = false) {
       getDashboard(),
       IS_DESKTOP ? getDesktopInfo().catch(() => null) : Promise.resolve(null),
     ]);
+    if (seq !== refreshSeq) return;
     if (deskInfo) {
       state.desktopInfo = deskInfo;
       if (typeof deskInfo.alwaysOnTop === "boolean") state.alwaysOnTop = deskInfo.alwaysOnTop;
@@ -1099,27 +1131,33 @@ async function refreshAll(resetDraft = false, silent = false) {
       syncLangFromDashboard(dash.uiLanguage);
     }
     state.dashboard = dash;
+    if (dash.driveRootsAllowed || dash.driveRootsLocked) state.driveRootsConfirm = false;
     state.transportError = null;
     state.transportCode = null;
 
     const [appRes, actRes] = await Promise.all([
-      listApprovals().catch((err) => ({ items: [], error: err })),
-      listActivity(null).catch((err) => ({ items: [], nextCursor: null, error: err })),
+      listApprovals().catch((err) => ({ items: null, error: err })),
+      listActivity(null).catch((err) => ({ items: null, nextCursor: null, error: err })),
     ]);
+    if (seq !== refreshSeq) return;
 
-    state.approvals = appRes.items ?? [];
+    if (Array.isArray(appRes.items)) {
+      state.approvals = appRes.items;
+    }
     state.approvalsUnsupported = Boolean(appRes.unsupported);
     state.approvalsError =
       appRes.error && dash.enforcement === "active"
         ? appRes.error.message || t("panel.fetchApprovalsFailed")
         : null;
-    const freshActivities = actRes.items ?? [];
-    if (silent && state.activities.length > freshActivities.length && state.activeTab === "activity") {
-      const seen = new Set(freshActivities.map((a) => a.id));
-      state.activities = [...freshActivities, ...state.activities.filter((a) => !seen.has(a.id))];
-    } else {
-      state.activities = freshActivities;
-      state.activityNextCursor = actRes.nextCursor ?? null;
+    if (Array.isArray(actRes.items)) {
+      const freshActivities = actRes.items;
+      if (silent && state.activities.length > freshActivities.length && state.activeTab === "activity") {
+        const seen = new Set(freshActivities.map((a) => a.id));
+        state.activities = [...freshActivities, ...state.activities.filter((a) => !seen.has(a.id))];
+      } else {
+        state.activities = freshActivities;
+        state.activityNextCursor = actRes.nextCursor ?? null;
+      }
     }
     state.activityUnsupported = Boolean(actRes.unsupported);
     state.activityError =
@@ -1130,6 +1168,7 @@ async function refreshAll(resetDraft = false, silent = false) {
     syncPolicySelection(resetDraft);
     ensureRunningPoll();
   } catch (error) {
+    if (seq !== refreshSeq) return;
     state.transportError = error?.message || t("panel.transportError");
     state.transportCode = error?.code || "transport";
     state.dashboard = null;
@@ -1137,9 +1176,20 @@ async function refreshAll(resetDraft = false, silent = false) {
     state.activities = [];
     state.activityNextCursor = null;
   } finally {
-    state.loading = false;
-    if (!silent) $("refresh-btn").disabled = false;
-    renderAll();
+    if (seq === refreshSeq) {
+      state.loading = false;
+      if (!silent) $("refresh-btn").disabled = false;
+      renderAll();
+      if (queuedRefresh) {
+        const next = queuedRefresh;
+        const resolve = queuedRefreshResolve;
+        queuedRefresh = null;
+        queuedRefreshPromise = null;
+        queuedRefreshResolve = null;
+        await refreshAll(next.resetDraft, next.silent);
+        resolve?.();
+      }
+    }
   }
 }
 
@@ -1235,6 +1285,8 @@ function setupControls() {
     renderLangButton();
     renderAll();
   });
+  applyDomI18n();
+  renderLangButton();
   loadCachedLangPref().then(() => {
     applyDomI18n();
     renderLangButton();
@@ -1430,7 +1482,16 @@ function setupControls() {
       const btn = $("desktop-add-folder");
       if (btn) btn.disabled = true;
       try {
-        const res = await pickFolderAndAdd();
+        let res = await pickFolderAndAdd();
+        if (res?.code === "drive_root_disabled" && res.path) {
+          if (state.dashboard?.driveRootsLocked) {
+            showToast(t("overlay.driveRootsLocked"), "error");
+            return;
+          }
+          if (!globalThis.confirm(t("overlay.driveRootsConfirmText"))) return;
+          if (!await handlers.onSetDriveRoots(true)) return;
+          res = await pickFolderAndAdd(res.path);
+        }
         if (res?.cancelled) return;
         if (res?.ok) {
           showToast(t("desktop.folderAdded", { target: res.projectId || res.path }));
@@ -1502,6 +1563,10 @@ function setupControls() {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const tag = event.target?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (event.key === "Escape" && state.driveRootsConfirm) {
+      state.driveRootsConfirm = false;
+      renderOverviewPanel($("panel-overview"), state, handlers);
+    }
     if (event.key === "r" || event.key === "R") {
       event.preventDefault();
       refreshAll(false);

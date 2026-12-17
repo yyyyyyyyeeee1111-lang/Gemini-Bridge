@@ -21,7 +21,7 @@ from gemini_bridge.cli import main as cli
 from gemini_bridge.control_store import Problem, Store
 from gemini_bridge.i18n import save_ui_lang_pref
 from gemini_bridge.native_host import dispatch
-from gemini_bridge.owner_auth import secret_connection_id
+from gemini_bridge.owner_auth import OwnerAuth, secret_connection_id
 from gemini_bridge.service import build_app
 
 
@@ -29,7 +29,16 @@ class OwnerNotesTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.state = Path(folder.name) / "state"
+        root = Path(folder.name)
+        if os.name == "nt":
+            for sub in ("_fake_home", "_local", "_roaming"):
+                (root / sub).mkdir(exist_ok=True)
+            self.enterContext(patch.object(Path, "home", return_value=root / "_fake_home"))
+            self.enterContext(patch.dict(os.environ, {
+                "LOCALAPPDATA": str(root / "_local"),
+                "APPDATA": str(root / "_roaming"),
+            }))
+        self.state = root / "state"
         self.state.mkdir()
         self.store = Store(self.state / "control.sqlite3")
 
@@ -66,6 +75,27 @@ class OwnerNotesTests(unittest.TestCase):
         self.assertEqual((old["id"], old["text"], old["from"]), ("old", "旧留言", "owner"))
         self.assertEqual(second.claim_pending_notes("A", "read_file"), [])
         self.assertEqual((old["scope"], old["status"]), ("unassigned", "unassigned"))
+
+    def test_concurrent_store_and_owner_auth_wal_init_stress(self):
+        for round_idx in range(15):
+            store_path = self.state / f"concurrent-store-{round_idx}.sqlite3"
+            with closing(sqlite3.connect(store_path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS dummy(id INTEGER PRIMARY KEY)")
+            with ThreadPoolExecutor(4) as pool:
+                stores = list(pool.map(lambda _: Store(store_path), range(4)))
+            with stores[0].read_tx() as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+
+            auth_path = self.state / f"concurrent-auth-{round_idx}.sqlite3"
+            with closing(sqlite3.connect(auth_path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS dummy(id INTEGER PRIMARY KEY)")
+            with ThreadPoolExecutor(4) as pool:
+                auths = list(pool.map(
+                    lambda _: OwnerAuth(auth_path, "https://stress.example", "fixture"),
+                    range(4),
+                ))
+            with auths[0].tx() as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
 
     def test_cancel_and_expire(self):
         with patch("gemini_bridge.control_store.time.time", return_value=10):
@@ -223,6 +253,27 @@ class OwnerNotesTests(unittest.TestCase):
                     response = await request("tools/call", name="list_directory",
                                              arguments={"session_token": chat_token, "path": "."})
                     self.assertEqual([n["text"] for n in response["structuredContent"]["_owner_messages"]], [msg])
+
+                # A steer wakes only the addressed status poll and does not stop the job.
+                cmd = "Start-Sleep -Seconds 15" if os.name == "nt" else "sleep 15"
+                job = (await call("run_command", command=cmd, background=True))["structuredContent"]
+                job_id = job["job_id"]
+                poll = asyncio.create_task(call("command_status", job_id=job_id, wait_seconds=35))
+                async with asyncio.timeout(3):
+                    while not any(c["action"] == "command_status" for c in native("dashboard.get")["activeCalls"]):
+                        await asyncio.sleep(.05)
+                native("notes.enqueue", text="只给 B", cid=cid, sessionPath="/app/B", mode="steer")
+                await asyncio.sleep(.4)
+                self.assertFalse(poll.done())
+                native("notes.enqueue", text="换方向", cid=cid, sessionPath="/app/A", mode="steer")
+                status = (await asyncio.wait_for(poll, 3))["structuredContent"]
+                self.assertEqual(status["state"], "running")
+                self.assertEqual([n["text"] for n in status["_owner_messages"]], ["换方向"])
+                self.assertNotIn("_owner_messages", (await call("command_status", job_id=job_id))["structuredContent"])
+                self.assertEqual((await call("stop_command", job_id=job_id))["structuredContent"]["state"], "cancelled")
+                other = await request("tools/call", name="list_directory",
+                                      arguments={"session_token": ticket_b, "path": "."})
+                self.assertEqual([n["text"] for n in other["structuredContent"]["_owner_messages"]], ["只给 B"])
 
                 # The worker mints a binding on approved execution, tied to the original chat.
                 native("session.mode", cid=cid, path="/app/B", mode="ask")

@@ -34,7 +34,7 @@ usage() {
 Usage: bootstrap.sh [options]
 
 Options:
-  --version <tag>       Install a specific tag (e.g. v0.2.2) or "main" (default: latest release)
+  --version <tag>       Install a specific tag (e.g. v0.2.5) or "main" (default: latest release)
   --source-dir <path>   Install from an existing local repository directory
   --chrome-id <id>      Register an additional Chromium extension ID (repeatable)
   --web                 Install optional headless web preview & screenshot plugin
@@ -116,9 +116,12 @@ resolve_latest_tag() {
     local effective=""
     if command -v curl >/dev/null 2>&1; then
         effective="$(curl -fsSLI -o /dev/null -w '%{url_effective}' -A "GeminiBridge-Bootstrap/1.0" "$url" 2>/dev/null || true)"
+    elif command -v wget >/dev/null 2>&1; then
+        effective="$(wget --spider --max-redirect=5 --user-agent="GeminiBridge-Bootstrap/1.0" "$url" 2>&1 | sed -n 's/^[[:space:]]*Location:[[:space:]]*\([^[:space:]]*\).*$/\1/p' | tr -d '\r' | tail -n 1 || true)"
     fi
     if [[ "$effective" == */releases/tag/* ]]; then
-        printf '%s\n' "${effective##*/releases/tag/}"
+        local tag="${effective##*/releases/tag/}"
+        printf '%s\n' "${tag%%[?#]*}"
         return 0
     fi
     warn "Could not resolve latest release tag; falling back to branch 'main'."
@@ -383,11 +386,13 @@ if $HAS_FIXED_KEY; then
     PRIMARY_ID="$MANIFEST_CHROME_ID"
 fi
 HOST_ARGS+=(--chrome-id "$PRIMARY_ID")
-for _id in "${EXTRA_CHROME_IDS[@]}"; do
-    if [[ -n "$_id" && "$_id" != "$PRIMARY_ID" ]]; then
-        HOST_ARGS+=(--chrome-id "$_id")
-    fi
-done
+if ((${#EXTRA_CHROME_IDS[@]} > 0)); then
+    for _id in "${EXTRA_CHROME_IDS[@]}"; do
+        if [[ -n "$_id" && "$_id" != "$PRIMARY_ID" ]]; then
+            HOST_ARGS+=(--chrome-id "$_id")
+        fi
+    done
+fi
 
 log "Registering browser Native Messaging hosts..."
 "$COMMAND_PATH" "${HOST_ARGS[@]}"

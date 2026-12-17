@@ -310,13 +310,17 @@ export function isWindowsPlatform(nav = globalThis.navigator) {
   return /\bwin(?:dows|32|64)?\b/i.test(plat);
 }
 
+const DEFAULT_CHROMIUM_EXTENSION_ID = "emacdnjklablpggjeffmmnmjpfdjieal";
+
 export function formatInstallCommand({ isWindows = isWindowsPlatform(), extId = "" } = {}) {
+  const cleanId = String(extId ?? "").trim();
+  const effectiveId = cleanId && cleanId !== DEFAULT_CHROMIUM_EXTENSION_ID ? cleanId : "";
   if (isWindows) {
-    return extId
-      ? `pwsh -ExecutionPolicy Bypass -File scripts\\install.ps1 -ChromeId ${extId}`
-      : "pwsh -ExecutionPolicy Bypass -File scripts\\install.ps1";
+    return effectiveId
+      ? `powershell -ExecutionPolicy Bypass -File scripts\\install.ps1 -ChromeId ${effectiveId}`
+      : "powershell -ExecutionPolicy Bypass -File scripts\\install.ps1";
   }
-  return extId ? `bash scripts/install.sh --chrome-id ${extId}` : "bash scripts/install.sh";
+  return effectiveId ? `bash scripts/install.sh --chrome-id ${effectiveId}` : "bash scripts/install.sh";
 }
 
 export function sampleProjectPath(isWindows = isWindowsPlatform()) {
@@ -333,6 +337,17 @@ export function formatTime(iso) {
     second: "2-digit",
     hour12: false,
   }).format(new Date(ts));
+}
+
+export function renderDesktopStopButton(button, activeCalls) {
+  const stoppable = activeCalls.filter((call) => call?.stoppable && call.id);
+  button.hidden = !stoppable.length;
+  if (button.hidden) {
+    delete button.dataset.callId;
+    return;
+  }
+  button.dataset.callId = stoppable[0].id;
+  button.textContent = t("desktop.stopCallCount", { count: stoppable.length });
 }
 
 export function formatRemaining(expiresAt) {
@@ -384,6 +399,8 @@ function renderEmpty(title, hint) {
   ]);
 }
 
+export const GEMINI_CONNECTED_APPS_URL = "https://gemini.google.com/apps";
+
 export function renderSetupGuide(state, handlers) {
   const dash = state.dashboard;
   const svcReady = !state.transportError && dash?.service?.state === "ready";
@@ -413,6 +430,10 @@ export function renderSetupGuide(state, handlers) {
             num: "1",
             title: t("setup.stepCopyMcp"),
             cmd: `${origin.replace(/\/$/, "")}/mcp`,
+            actionLink: {
+              href: GEMINI_CONNECTED_APPS_URL,
+              label: t("setup.openConnectedApps"),
+            },
           },
           {
             num: "2",
@@ -473,6 +494,18 @@ export function renderSetupGuide(state, handlers) {
         copyBtn.textContent = t("setup.copyManual");
       }
     });
+    const actionChildren = [copyBtn];
+    if (s.actionLink?.href) {
+      actionChildren.push(
+        el("a", {
+          class: "setup-link-btn",
+          href: s.actionLink.href,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          text: s.actionLink.label,
+        })
+      );
+    }
     list.append(
       el("div", { class: "setup-step" }, [
         el("div", { class: "setup-step-head" }, [
@@ -481,7 +514,7 @@ export function renderSetupGuide(state, handlers) {
         ]),
         el("div", { class: "setup-cmd-row" }, [
           el("code", { class: "setup-cmd", text: s.cmd }),
-          copyBtn,
+          el("div", { class: "setup-cmd-actions" }, actionChildren),
         ]),
       ])
     );
@@ -758,15 +791,14 @@ export function renderApprovalsPanel(container, state, handlers) {
   }
 }
 
-const OWNER_NOTE_STATUS_META = {
-  queued: { label: "排队中", tone: "ask" },
-  delivered: { label: "已送达", tone: "allow" },
-  cancelled: { label: "已撤回", tone: "neutral" },
-  expired: { label: t("noteState.expired"), tone: "neutral" },
-};
-
 function getNoteStatusMeta(status) {
-  const tones = { queued: "ask", delivered: "allow", cancelled: "neutral", expired: "neutral" };
+  const tones = {
+    queued: "ask",
+    unassigned: "ask",
+    delivered: "allow",
+    cancelled: "neutral",
+    expired: "neutral",
+  };
   const tone = tones[status];
   if (!tone) return { label: status, tone: "neutral" };
   return { label: t(`noteState.${status}`), tone };
@@ -902,11 +934,15 @@ export function renderOwnerNotesSection(state, handlers) {
       if (note.deliveredTool) metaParts.push(t("notes.deliveredMeta", { action: formatAction(note.deliveredTool) }));
       if (note.cid && note.cid !== "*") metaParts.push(t("notes.connMeta", { name: connMap.get(note.cid) || note.cid }));
 
-      if (metaParts.length > 0 || note.status === "queued") {
+      const canCancelNote =
+        note.status === "queued" ||
+        note.status === "unassigned" ||
+        (note.scope === "global" && note.status === "delivered");
+      if (metaParts.length > 0 || canCancelNote) {
         const foot = el("div", { class: "note-item-foot" }, [
           el("span", { class: "note-item-meta", text: metaParts.join(" · ") }),
         ]);
-        if (note.status === "queued" && handlers?.onCancelNote) {
+        if (canCancelNote && handlers?.onCancelNote) {
           const cancelBtn = el("button", {
             type: "button",
             class: "btn btn-ghost notes-cancel-btn",
@@ -1033,6 +1069,9 @@ export function renderPermissionsPanel(container, state, handlers) {
   const plugins = Array.isArray(dash.plugins) ? dash.plugins : [];
   const isSaving = state.policySaveState === "saving";
   const controlsDisabled = isSaving;
+  if (project.driveRootDisabled) {
+    container.append(el("div", { class: "policy-notice", "data-tone": "preview", text: t("overlay.driveRootDisabledBadge") }));
+  }
 
   if (dash.projects.length > 1) {
     const projSelect = el("select", { id: "perm-proj-select" });
@@ -1382,6 +1421,57 @@ export function renderPermissionsPanel(container, state, handlers) {
 // ============================================================
 // 3. 总览面板
 // ============================================================
+// One global setting, shared by the Gemini overlay and both overview panels.
+export function renderDriveRootsControl(state, apply, redraw, overlay = false) {
+  const { driveRootsAllowed: allowed, driveRootsLocked: locked } = state.dashboard;
+  const disabled = Boolean(state.driveRootsSaving || locked);
+  const toggle = el("button", {
+    type: "button",
+    role: "switch",
+    class: overlay ? "gb-toggle-pill" : "btn",
+    "aria-checked": String(allowed),
+    "aria-label": t("overlay.driveRootsLabel"),
+    text: overlay ? "" : t(allowed ? "overlay.driveRootsOn" : "overlay.driveRootsOff"),
+    disabled,
+  });
+  toggle.addEventListener("click", () => {
+    if (disabled) return;
+    if (allowed) return apply(false);
+    state.driveRootsConfirm = !state.driveRootsConfirm;
+    redraw();
+  });
+  const box = el("section", { class: overlay ? "gb-box" : "project-item", "data-section": "drive-roots" }, [
+    el("div", { class: overlay ? "gb-switch-row" : "project-head", "data-on": String(allowed) }, [
+      el("span", { class: overlay ? "gb-switch-title" : "project-name", text: t("overlay.driveRootsLabel") }),
+      toggle,
+    ]),
+    el("p", {
+      class: overlay ? "gb-switch-detail" : "section-sub",
+      text: t(locked ? "overlay.driveRootsLocked" : "overlay.driveRootsBoxHint"),
+    }),
+  ]);
+  if (state.driveRootsConfirm && !allowed && !locked) {
+    const cancel = el("button", {
+      type: "button", class: overlay ? "gb-btn-ghost" : "btn", disabled,
+      "data-action": "cancel-drive-roots", text: t("overlay.cancel"),
+    });
+    const confirm = el("button", {
+      type: "button", class: overlay ? "gb-btn-primary" : "btn btn-primary", disabled,
+      "data-action": "confirm-drive-roots", text: t("overlay.driveRootsConfirmAllow"),
+    });
+    cancel.addEventListener("click", () => {
+      state.driveRootsConfirm = false;
+      redraw();
+    });
+    confirm.addEventListener("click", () => apply(true));
+    box.append(el("div", { class: overlay ? "gb-risk-confirm" : "risk-confirm" }, [
+      el("p", { class: overlay ? "gb-risk-msg" : "risk-msg", role: "alert", text: t("overlay.driveRootsConfirmText") }),
+      el("div", { class: overlay ? "gb-risk-foot" : "risk-foot" }, [cancel, confirm]),
+    ]));
+  }
+  return box;
+}
+
 export function renderOverviewPanel(container, state, handlers) {
   container.replaceChildren();
 
@@ -1424,6 +1514,9 @@ export function renderOverviewPanel(container, state, handlers) {
     ]),
   ]);
   container.append(statGrid);
+  if (typeof dash.driveRootsAllowed === "boolean" && handlers.onSetDriveRoots) {
+    container.append(renderDriveRootsControl(state, handlers.onSetDriveRoots, () => renderOverviewPanel(container, state, handlers)));
+  }
 
   if (!svcReady) {
     container.append(renderSetupGuide(state, handlers));
@@ -1490,6 +1583,7 @@ export function renderOverviewPanel(container, state, handlers) {
     const card = el("article", { class: "project-item" }, [
       el("div", { class: "project-head" }, [
         el("span", { class: "project-name", text: project.id }),
+        project.driveRootDisabled ? el("span", { class: "tag", "data-tone": "ask", text: t("overlay.driveRootDisabledBadge") }) : null,
         project.isDefault ? el("span", { class: "tag", "data-tone": "neutral", text: t("overview.defaultTag") }) : null,
       ]),
       el("p", { class: "project-path mono", text: project.path }),
