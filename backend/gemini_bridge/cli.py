@@ -836,6 +836,14 @@ def main(argv=None):
     commands.add_parser("remove", help="Unregister a project").add_argument("name")
     commands.add_parser("projects", help="List registered projects")
     commands.add_parser("approve", help="Approve the OAuth link code shown in your browser").add_argument("code")
+    local_token = commands.add_parser(
+        "local-token",
+        help="Mint a long-lived loopback bearer token for a local MCP client (e.g. Claude Code)",
+    )
+    local_token.add_argument("--days", type=int, default=365, help="Token lifetime in days (default 365)")
+    local_token.add_argument("--rotate", action="store_true", help="Replace any stored local token")
+    local_token.add_argument("--origin", help="Override the origin the running service uses")
+    local_token.add_argument("--state-dir", type=Path, help="State directory of the running Bridge")
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
@@ -905,6 +913,13 @@ def main(argv=None):
             print(json.dumps(config(directory), indent=2, ensure_ascii=False))
         elif args.command == "approve":
             approve(directory, args.code)
+        elif args.command == "local-token":
+            from .local_access import ensure_local_token, seed_local_policies
+
+            directory = args.state_dir or directory
+            info = ensure_local_token(directory, origin=args.origin, days=args.days, rotate=args.rotate)
+            info["projectsGrantedRead"] = seed_local_policies(directory, info["connectionId"])
+            print(json.dumps(info, ensure_ascii=False, indent=2))
         elif args.command == "install-host":
             from .install_host import install as register
 
