@@ -12,7 +12,7 @@ from .control_store import Problem, Store
 from .i18n import save_ui_lang_pref, t, ui_language_payload
 from .settings import (
     drive_roots_allowed, drive_roots_override, is_drive_root, read_json, set_drive_roots_allowed, state_dir,
-    stored_drive_roots_allowed,
+    stored_drive_roots_allowed, state_lock, write_json,
 )
 
 from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
@@ -86,7 +86,12 @@ def dashboard(directory, store, instance, service, chat_path=None):
         projects, registry = [], "unavailable"
     if store:
         capabilities["ownerNoteScopes"] = True
+        capabilities["progressUpdates"] = True
     capabilities["uiLanguage"] = True
+    # Only expose the preference. The endpoint, URL secret and tunnel token stay local.
+    if sys.platform == "win32":
+        prefs = read_json(directory / "desktop_prefs.json", {})
+        capabilities["desktopSecretUrl"] = isinstance(prefs, dict) and prefs.get("authMode") == "secret-url"
     summary = store.dashboard(instance) if store else {
         "connections": [], "policies": [], "pendingCount": 0, "activeApprovalScopes": [],
         "activeCalls": [], "lastToolCall": None,
@@ -106,6 +111,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         "capabilities": capabilities,
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
+        "progressUpdates": store.list_progress(20) if store else [],
         "chatSessions": store.list_chat_sessions(instance, chat_path=chat_path) if store else [],
         **summary,
     }
@@ -118,6 +124,7 @@ def dispatch(request, directory=None):
             return error("version", t("native.version", directory=directory))
         fields = {
             "dashboard.get": set(),
+            "connections.name": {"cid", "name"},
             "projects.pick": set(),
             "projects.add": {"path"},
             "projects.remove": {"projectId"},
@@ -132,9 +139,11 @@ def dispatch(request, directory=None):
             "notes.enqueue": {"text"},
             "notes.cancel": {"id"},
             "session.ticket": {"cid", "path"},
+            "session.name": {"number", "name"},
             "session.mode": {"cid", "path", "mode"},
             "session.project": {"cid", "path", "project"},
             "prefs.setLanguage": {"lang"},
+            "prefs.setDesktopSecretUrl": {"enabled"},
             "notify.send": {"title", "message"},
             "access.setDriveRoots": {"allowed"},
         }
@@ -167,6 +176,17 @@ def dispatch(request, directory=None):
             if "chatPath" in request and (not isinstance(chat_path, str) or not chat_path.startswith("/")):
                 return error("invalid_request", t("native.invalid_fields", directory=directory))
             data = dashboard(directory, store, instance, service, chat_path=chat_path)
+        elif op == "prefs.setDesktopSecretUrl":
+            if sys.platform != "win32" or type(request["enabled"]) is not bool:
+                return error("invalid_request", t("native.invalid_fields", directory=directory))
+            with state_lock(directory, name="desktop_prefs.lock", blocking=True):
+                prefs_path = directory / "desktop_prefs.json"
+                prefs = read_json(prefs_path, {})
+                if not isinstance(prefs, dict):
+                    return error("invalid_request", t("native.invalid_fields", directory=directory))
+                prefs["authMode"] = "secret-url" if request["enabled"] else "oauth"
+                write_json(prefs_path, prefs)
+            data = {"enabled": request["enabled"]}
         elif op == "prefs.setLanguage":
             try:
                 save_ui_lang_pref(directory, request["lang"])
@@ -180,6 +200,8 @@ def dispatch(request, directory=None):
             data = _drive_roots_status(directory, endpoint, allowed=request["allowed"])
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))
+        elif op == "connections.name":
+            data = store.set_connection_name(instance, request["cid"], request["name"])
         elif op == "session.ticket":
             if not store.catalog(instance).get("capabilities", {}).get("sessionTickets"):
                 return error("unavailable", t("native.update_helper", directory=directory))
@@ -188,6 +210,8 @@ def dispatch(request, directory=None):
                 return error("invalid_request", t("native.invalid_lookup", directory=directory))
             data = store.chat_ticket(instance, request["cid"], request["path"], request.get("draftToken"),
                                      lookup_only=lookup)
+        elif op == "session.name":
+            data = store.set_session_name(instance, request["number"], request["name"])
         elif op == "session.mode":
             if not store.catalog(instance).get("capabilities", {}).get("sessionModes"):
                 return error("unavailable", t("native.update_helper", directory=directory))

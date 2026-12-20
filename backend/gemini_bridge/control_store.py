@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -19,6 +20,58 @@ SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
 CHAT_PATH = re.compile(r"/(?:u/\d+/)?(?:app/(?P<chat_id>[\w-]{1,160})|agent)")
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
+
+
+def client_connected(directory, instance):
+    if not instance:
+        return False
+    try:
+        uri = (Path(directory) / "control.sqlite3").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+            return db.execute("SELECT 1 FROM connected_links WHERE instance=? LIMIT 1", (instance,)).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def pending_connection_names(directory, instance) -> dict[str, str]:
+    """Poll without initializing a database or taking the control-plane write lock."""
+    if not instance:
+        return {}
+    try:
+        uri = (Path(directory) / "control.sqlite3").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+            return dict(db.execute(
+                "SELECT c.id,c.label FROM connected_links l JOIN connections c ON c.id=l.cid "
+                "LEFT JOIN connection_names n ON n.cid=c.id "
+                "WHERE l.instance=? AND n.cid IS NULL ORDER BY l.link_order", (instance,),
+            ))
+    except (OSError, sqlite3.OperationalError):
+        # Startup, schema migration, or a busy database. Retry on the next poll.
+        return {}
+
+
+SESSION_LINKS = (
+    " FROM session_names n JOIN chat_sessions s ON s.token=n.token "
+    "JOIN connected_links l ON l.cid=s.cid JOIN connection_display c ON c.id=s.cid "
+    "WHERE l.instance=? AND s.chat_path NOT LIKE 'draft:%' "
+)
+
+
+def pending_session_names(directory, instance):
+    if not instance:
+        return {}
+    try:
+        uri = (Path(directory) / "control.sqlite3").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+            return dict(db.execute(
+                "SELECT n.id,c.label" + SESSION_LINKS + "AND n.name IS NULL ORDER BY n.id", (instance,)
+            ))
+    except (OSError, sqlite3.OperationalError):
+        return {}
+
+
+def _name_key(name):
+    return unicodedata.normalize("NFKC", name.strip()).casefold()
 
 
 def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
@@ -63,6 +116,12 @@ class Store(NoteRouting):
             "CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,label TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS catalogs(instance TEXT PRIMARY KEY,data TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid))",
+            # A private URL provisions a policy identity before any client has
+            # contacted this process. Only the UI needs proof of a live request.
+            "CREATE TABLE IF NOT EXISTS private_link_state(instance TEXT PRIMARY KEY,cid TEXT,confirmed INTEGER)",
+            "CREATE VIEW IF NOT EXISTS connected_links AS "
+            "SELECT l.rowid AS link_order,l.instance,l.cid FROM current_links l LEFT JOIN private_link_state p ON l.instance=p.instance "
+            "WHERE p.instance IS NULL OR (p.cid=l.cid AND p.confirmed=1)",
             "CREATE TABLE IF NOT EXISTS chat_sessions("
             "cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE,"
             "mode TEXT NOT NULL DEFAULT 'inherit', project TEXT, revision INTEGER NOT NULL DEFAULT 1,"
@@ -97,10 +156,33 @@ class Store(NoteRouting):
             "session_token TEXT, PRIMARY KEY(id,kind))",
             "CREATE TABLE IF NOT EXISTS window_captures("
             "path TEXT PRIMARY KEY, cid TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS progress_updates("
+            "id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL, session_token TEXT, "
+            "project TEXT, stage TEXT NOT NULL, summary TEXT NOT NULL, step TEXT, plan_json TEXT, "
+            "need_attention INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS progress_updates_recent ON progress_updates(instance,created_at DESC)",
         )
         with self.tx() as db:
             for stmt in ddl:
                 db.execute(stmt)
+            # A NULL name records a skipped prompt. Only grandfather existing ids once.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_names'").fetchone():
+                db.execute("CREATE TABLE connection_names(cid TEXT PRIMARY KEY, name TEXT)")
+                db.execute("INSERT INTO connection_names(cid) SELECT id FROM connections")
+            # Authentication and ticket routing must keep using the original connections.label.
+            db.execute(
+                "CREATE VIEW IF NOT EXISTS connection_display AS "
+                "SELECT c.id,coalesce(n.name,c.label) AS label FROM connections c "
+                "LEFT JOIN connection_names n ON n.cid=c.id"
+            )
+            # Public serials follow the ticket through draft promotion and re-pairing.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_names'").fetchone():
+                db.execute("CREATE TABLE session_names(id INTEGER PRIMARY KEY, token TEXT UNIQUE, name TEXT)")
+                db.execute("INSERT INTO session_names(token,name) SELECT token,'' FROM chat_sessions ORDER BY rowid")
+            db.execute(
+                "CREATE TRIGGER IF NOT EXISTS register_session_name AFTER INSERT ON chat_sessions "
+                "BEGIN INSERT OR IGNORE INTO session_names(token) VALUES (new.token); END"
+            )
             self.migrate_notes(db)
             cols = {row["name"] for row in db.execute("PRAGMA table_info(chat_sessions)").fetchall()}
             if "mode" not in cols:
@@ -113,12 +195,23 @@ class Store(NoteRouting):
                 scols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "session_token" not in scols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN session_token TEXT")
+            db.execute(
+                "CREATE VIEW IF NOT EXISTS approval_display AS "
+                "SELECT a.id, CASE WHEN n.id IS NULL THEN c.label ELSE "
+                "coalesce(nullif(n.name,''),'#'||n.id)||' · '||c.label END AS label "
+                "FROM approvals a JOIN connection_display c ON c.id=a.cid "
+                "LEFT JOIN session_names n ON n.token=a.session_token"
+            )
             for tbl in ("active_tool_calls", "last_tool_calls"):
                 tcols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "summary" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
                 if "chat_path" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
+                if "cid" not in tcols:
+                    db.execute(f"ALTER TABLE {tbl} ADD COLUMN cid TEXT")
+                if tbl == "last_tool_calls" and "started" not in tcols:
+                    db.execute("ALTER TABLE last_tool_calls ADD COLUMN started REAL")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -167,6 +260,10 @@ class Store(NoteRouting):
         )
         db.execute(
             "UPDATE reply_bindings SET cid=? WHERE instance=? AND session_token=?",
+            (new_cid, instance, token),
+        )
+        db.execute(
+            "UPDATE progress_updates SET cid=? WHERE instance=? AND session_token=?",
             (new_cid, instance, token),
         )
 
@@ -472,15 +569,16 @@ class Store(NoteRouting):
     def list_chat_sessions(self, instance, chat_path: str | None = None):
         with self.read_tx() as db:
             select = (
-                "SELECT cid, chat_path, mode, project, revision FROM chat_sessions "
+                "SELECT cid, chat_path, mode, project, revision, n.id AS number, n.name FROM chat_sessions s "
+                "JOIN session_names n ON n.token=s.token "
                 "WHERE cid IN (SELECT cid FROM current_links WHERE instance=?) "
                 "AND chat_path NOT LIKE 'draft:%'"
             )
-            rows = list(db.execute(select + " ORDER BY rowid DESC LIMIT 50", (instance,)).fetchall())
+            rows = list(db.execute(select + " ORDER BY s.rowid DESC LIMIT 50", (instance,)).fetchall())
             if isinstance(chat_path, str) and chat_path and not chat_path.startswith("draft:"):
                 seen = {(r["cid"], r["chat_path"]) for r in rows}
                 extra = db.execute(
-                    select + " AND chat_path=? ORDER BY rowid DESC",
+                    select + " AND chat_path=? ORDER BY s.rowid DESC",
                     (instance, chat_path),
                 ).fetchall()
                 for r in extra:
@@ -492,6 +590,8 @@ class Store(NoteRouting):
                 {
                     "cid": r["cid"],
                     "path": r["chat_path"],
+                    "number": r["number"],
+                    "name": r["name"] or "",
                     "mode": r["mode"],
                     "project": r["project"],
                     "revision": r["revision"],
@@ -499,8 +599,12 @@ class Store(NoteRouting):
                 for r in rows
             ]
 
-    def register_catalog(self, instance, config, links):
+    def register_catalog(self, instance, config, links, *, private_cid=None):
         with self.tx() as db:
+            # Reset even for a fixed origin. Names and permissions persist by cid.
+            db.execute("DELETE FROM private_link_state")
+            if private_cid:
+                db.execute("INSERT INTO private_link_state VALUES (?,?,0)", (instance, private_cid))
             # A previous server could have exited during an invocation.
             db.execute("DELETE FROM active_tool_calls WHERE instance=?", (instance,))
             db.execute("DELETE FROM local_job_controls WHERE instance=?", (instance,))
@@ -557,11 +661,61 @@ class Store(NoteRouting):
             raise Problem("unavailable", self._text("approval.catalog_unavailable"))
         return json.loads(row[0])
 
+    def confirm_private_link(self, instance, cid):
+        with self.tx() as db:
+            db.execute("UPDATE private_link_state SET confirmed=1 WHERE instance=? AND cid=? AND confirmed=0",
+                       (instance, cid))
+
     def sync_links(self, instance, links):
         with self.tx() as db:
             db.execute("DELETE FROM current_links WHERE instance=?", (instance,))
             db.executemany("INSERT OR REPLACE INTO connections VALUES (?,?)", links.items())
             db.executemany("INSERT INTO current_links VALUES (?,?)", ((instance, cid) for cid in links))
+
+    def _validated_name(self, name):
+        if not isinstance(name, str) or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in name):
+            raise Problem("invalid_name", self._text("connection.invalid_name"))
+        label = unicodedata.normalize("NFC", name.strip())
+        if (name and not label) or len(label) > 32:
+            raise Problem("invalid_name", self._text("connection.invalid_name"))
+        return label
+
+    def set_session_name(self, instance, number, name):
+        if type(number) is not int or not 0 < number < 2**63:
+            raise Problem("invalid_request", self._text("session.invalid_path"))
+        label = self._validated_name(name)
+        with self.tx() as db:
+            if not db.execute("SELECT 1" + SESSION_LINKS + "AND n.id=?", (instance, number)).fetchone():
+                raise Problem("not_found", self._text("session.connection_unavailable"))
+            if label:
+                others = db.execute("SELECT n.name" + SESSION_LINKS + "AND n.id<>? AND n.name IS NOT NULL", (instance, number))
+                if any(_name_key(r[0]) == _name_key(label) for r in others):
+                    raise Problem("duplicate_name", self._text("session.duplicate_name"))
+            db.execute("UPDATE session_names SET name=? WHERE id=?", (label, number))
+            return {"number": number, "name": label}
+
+    def set_connection_name(self, instance, cid, name):
+        if not isinstance(cid, str) or not cid or not cid.isprintable():
+            raise Problem("invalid_connection", self._text("connection.invalid_connection"))
+        label = self._validated_name(name)
+        with self.tx() as db:
+            row = db.execute(
+                "SELECT c.label FROM connections c JOIN current_links l ON l.cid=c.id "
+                "WHERE l.instance=? AND c.id=?", (instance, cid),
+            ).fetchone()
+            if not row:
+                raise Problem("invalid_connection", self._text("connection.invalid_connection"))
+            if label:
+                key = _name_key(label)
+                others = db.execute(
+                    "SELECT c.label,n.name FROM current_links l JOIN connections c ON c.id=l.cid "
+                    "LEFT JOIN connection_names n ON n.cid=c.id WHERE l.instance=? AND c.id<>?",
+                    (instance, cid),
+                )
+                if any(_name_key(value) == key for other in others for value in other if value):
+                    raise Problem("duplicate_name", self._text("connection.duplicate_name"))
+            db.execute("INSERT OR REPLACE INTO connection_names(cid,name) VALUES (?,?)", (cid, label or None))
+            return {"id": cid, "label": label or row["label"]}
 
     @staticmethod
     def policy(db, cid, project):
@@ -760,7 +914,7 @@ class Store(NoteRouting):
             self.expire(db)
             query = """SELECT a.*,json_extract(a.snapshot,'$.replyNotice') AS reply_notice,
                               json_extract(a.snapshot,'$.displayImpact') AS display_impact,c.label
-                       FROM approvals a JOIN connections c ON c.id=a.cid WHERE a.id=?"""
+                       FROM approvals a JOIN approval_display c ON c.id=a.id WHERE a.id=?"""
             row = db.execute(query, (aid,)).fetchone()
             if not row or (cid is not None and not self.approval_accessible(db, row, cid, session=session)) or (
                 instance is not None and row["instance"] != instance
@@ -865,11 +1019,11 @@ class Store(NoteRouting):
         self.stale_approvals(db, cid, project, keep=aid)
 
     @staticmethod
-    def start_tool_call(db, instance, project, action, summary=None, *, chat_path=None):
+    def start_tool_call(db, instance, project, action, summary=None, *, chat_path=None, cid=None):
         call_id = uuid.uuid4().hex
         db.execute(
-            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path) VALUES (?,?,?,?,?,?,?)",
-            (instance, call_id, project, action, time.time(), summary, chat_path),
+            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,cid) VALUES (?,?,?,?,?,?,?,?)",
+            (instance, call_id, project, action, time.time(), summary, chat_path, cid),
         )
         return call_id
 
@@ -913,7 +1067,7 @@ class Store(NoteRouting):
     def finish_tool_call(self, instance, call_id, status, *, background=False):
         with self.tx() as db:
             row = db.execute(
-                "SELECT project,action,summary,chat_path FROM active_tool_calls WHERE instance=? AND id=?",
+                "SELECT project,action,summary,chat_path,cid,started FROM active_tool_calls WHERE instance=? AND id=?",
                 (instance, call_id),
             ).fetchone()
             if row is not None:
@@ -935,8 +1089,9 @@ class Store(NoteRouting):
                            (status, time.time(), instance, call_id))
                 db.execute(
                     "INSERT OR REPLACE INTO last_tool_calls"
-                    "(instance,id,project,action,status,finished,summary,chat_path) VALUES (?,?,?,?,?,?,?,?)",
-                    (instance, call_id, row["project"], row["action"], status, time.time(), row["summary"], row["chat_path"]),
+                    "(instance,id,project,action,status,finished,summary,chat_path,cid,started) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (instance, call_id, row["project"], row["action"], status, time.time(), row["summary"],
+                     row["chat_path"], row["cid"], row["started"]),
                 )
 
     def dashboard(self, instance):
@@ -979,7 +1134,8 @@ class Store(NoteRouting):
                 "connections": [
                     dict(r)
                     for r in db.execute(
-                        "SELECT * FROM connections WHERE id IN (SELECT cid FROM current_links) ORDER BY label,id"
+                        "SELECT * FROM connection_display WHERE id IN (SELECT cid FROM connected_links WHERE instance=?) "
+                        "ORDER BY label,id", (instance,)
                     )
                 ],
                 "policies": [
@@ -1010,7 +1166,7 @@ class Store(NoteRouting):
                        json_extract(snapshot,'$.allowOptions') AS allow_options,
                        CASE WHEN action='run_command' THEN args END AS args FROM approvals
                 ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
-                SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
+                SELECT r.*,c.label FROM recent r JOIN approval_display c ON c.id=r.id
                 WHERE r.seq<? ORDER BY r.seq DESC""",
                 (bound,),
             )
@@ -1034,11 +1190,117 @@ class Store(NoteRouting):
             raise Problem("invalid_cursor", t("activity.invalid_cursor", directory=directory))
         return int(cursor) if cursor else 2**63 - 1
 
+    def _progress_item(self, db, row):
+        path = None
+        if row["session_token"]:
+            chat = self.get_chat_session(db, row["cid"], row["session_token"])
+            if chat:
+                path = chat["path"]
+        plan = []
+        if row["plan_json"]:
+            try:
+                parsed = json.loads(row["plan_json"])
+                if isinstance(parsed, list):
+                    plan = parsed
+            except (TypeError, ValueError):
+                plan = []
+        return {
+            "id": row["id"],
+            "cid": row["cid"],
+            "sessionPath": path,
+            "projectId": row["project"],
+            "stage": row["stage"],
+            "summary": row["summary"],
+            "step": row["step"],
+            "plan": plan,
+            "needAttention": bool(row["need_attention"]),
+            "createdAt": stamp(row["created_at"]),
+        }
+
+    def record_progress(
+        self,
+        cid,
+        summary,
+        *,
+        stage="explore",
+        step=None,
+        plan=None,
+        need_attention=False,
+        session_token=None,
+        project=None,
+    ):
+        clean_summary = " ".join(str(summary or "").split()).strip()[:600]
+        if not clean_summary:
+            raise Problem("invalid_request", "summary is required")
+        valid_stages = ("explore", "plan", "edit", "verify", "blocked")
+        norm_stage = str(stage or "explore").strip().lower()
+        if norm_stage not in valid_stages:
+            norm_stage = "explore"
+        clean_step = " ".join(str(step).split()).strip()[:32] if step is not None else None
+        if clean_step == "":
+            clean_step = None
+        valid_statuses = ("pending", "in_progress", "done", "blocked")
+        norm_plan = []
+        if isinstance(plan, list):
+            for entry in plan[:12]:
+                if isinstance(entry, str):
+                    text = " ".join(entry.split()).strip()[:120]
+                    if text:
+                        norm_plan.append({"item": text, "status": "pending"})
+                elif isinstance(entry, dict):
+                    text = " ".join(str(entry.get("item") or entry.get("text") or "").split()).strip()[:120]
+                    if not text:
+                        continue
+                    st = str(entry.get("status") or "pending").strip().lower()
+                    if st not in valid_statuses:
+                        st = "pending"
+                    norm_plan.append({"item": text, "status": st})
+        plan_json = json.dumps(norm_plan, ensure_ascii=False) if norm_plan else None
+        entry_id = uuid.uuid4().hex[:16]
+        now = time.time()
+        with self.tx() as db:
+            row = db.execute(
+                """INSERT INTO progress_updates(
+                    id,instance,cid,session_token,project,stage,summary,step,plan_json,need_attention,created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                (
+                    entry_id,
+                    self.note_instance or "",
+                    cid,
+                    session_token,
+                    project,
+                    norm_stage,
+                    clean_summary,
+                    clean_step,
+                    plan_json,
+                    1 if need_attention else 0,
+                    now,
+                ),
+            ).fetchone()
+            db.execute(
+                """DELETE FROM progress_updates WHERE instance=? AND id NOT IN (
+                    SELECT id FROM progress_updates WHERE instance=? ORDER BY created_at DESC LIMIT 200
+                )""",
+                (self.note_instance or "", self.note_instance or ""),
+            )
+            return self._progress_item(db, row)
+
+    def list_progress(self, limit=20):
+        if self.note_instance is None:
+            return []
+        with self.read_tx() as db:
+            rows = db.execute(
+                "SELECT * FROM progress_updates WHERE instance=? ORDER BY created_at DESC LIMIT ?",
+                (self.note_instance, max(1, min(int(limit), 50))),
+            ).fetchall()
+            return [self._progress_item(db, r) for r in rows]
+
     def activity(self, cursor):
         bound = self.cursor_bound(cursor, directory=self.directory)
         with self.read_tx() as db:
             rows = db.execute(
-                """SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid
+                """SELECT a.*,coalesce(d.label,c.label) AS label FROM activity a JOIN connection_display c ON c.id=a.cid
+                LEFT JOIN approval_display d ON d.id=a.aid
                 WHERE seq<? ORDER BY seq DESC LIMIT 31""",
                 (bound,),
             ).fetchall()

@@ -34,7 +34,7 @@ usage() {
 Usage: bootstrap.sh [options]
 
 Options:
-  --version <tag>       Install a specific tag (e.g. v0.2.5) or "main" (default: latest release)
+  --version <tag>       Install a specific tag (e.g. v0.2.8) or "main" (default: latest release)
   --source-dir <path>   Install from an existing local repository directory
   --chrome-id <id>      Register an additional Chromium extension ID (repeatable)
   --web                 Install optional headless web preview & screenshot plugin
@@ -222,7 +222,7 @@ assemble_chromium_extension_from_source() {
     rm -rf -- "$dest_dir"
     mkdir -p -- "$dest_dir/icons" "$dest_dir/locales"
     local files=(
-        api.js background.js bridge_overlay.js client.js consent_detector.js
+        api.js background.js bridge_overlay.js turn_progress.js island_motion.js client.js consent_detector.js
         content_boot.js i18n.js locales/en.js locales/zh-CN.js index.html
         panel.js renderers.js style.css
         icons/icon.svg icons/icon-16.png icons/icon-32.png icons/icon-48.png icons/icon-128.png

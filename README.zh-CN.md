@@ -6,7 +6,7 @@
 
 ## 复制给本机 Agent 安装
 
-> 请帮我安装 https://github.com/Sword-New-New/Gemini-Bridge 的最新正式版，优先使用仓库里的「一键安装」脚本（Windows 用 `scripts/bootstrap.ps1`，Linux/macOS 用 `scripts/bootstrap.sh`），不要手动复制扩展 ID（v0.2.0 起已固定并自动预注册）。安装完成后让我选择一个测试目录，带我完成 Gemini 配对（如果 Cloudflare 临时隧道 429，直接用内置自动降级或 `--tunnel-provider localhost.run`）。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
+> 请帮我安装 https://github.com/Sword-New-New/Gemini-Bridge 的最新正式版，优先使用仓库里的「一键安装」脚本（Windows 用 `scripts/bootstrap.ps1`，Linux/macOS 用 `scripts/bootstrap.sh`），不要手动复制扩展 ID（v0.2.0 起已固定并自动预注册）。安装完成后让我选择一个测试目录，带我完成 Gemini 配对。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
 
 支持 **Linux、macOS 和 Windows**。网页预览可选安装，独立桌面伴侣主要面向 Windows，Godot 试玩与录制在 Linux 上验证。网页截图可保存并返回诊断信息；实测中 Gemini 网页有时无法识别 MCP 返回的图片内容，此时可以把保存的图片直接附到对话。
 
@@ -30,7 +30,13 @@
 - **中英文双语界面（EN / 简体中文）**：支持 `auto` / `en` / `zh-CN` 统一语言偏好，在浏览器扩展、侧边栏与桌面伴侣之间实时同步。
 - **一码双端浏览器扩展**：同一份前端源码零依赖构建出 **Firefox** 与 **Chrome / Edge / Brave** 双端 MV3 扩展包（附备用侧栏），权限最小化（仅限 `https://gemini.google.com/*`、`nativeMessaging`、`notifications`、扩展私有 `storage`，以及 Chromium 端的 `sidePanel`），**零遥测、零数据收集**。
 - **插件化架构（通用核心 + 可选扩展）**：未安装领域插件时核心保持极简通用；安装如 `plugins/web`（本机无头 Chromium 网页截图与报错诊断）或 `plugins/godot` 等可选插件后，后端自动上报插件权限分组，前端「更多设置」动态呈现对应开关。
-- **独立桌面审批伴侣（支持官方桌面客户端）**：可选运行 `gemini-bridge app` 启动原生窗口与系统托盘（通过同进程桥接复用本机控制面、不额外暴露 HTTP 控制端口），支持界面内静默启停 `tunnel` / `serve`、Cloudflare Named Tunnel 固定域名、以及可选的 256 位私密网址直连模式（免外部浏览器 OAuth 跳转，兼容官方 Windows Gemini 桌面客户端直接绑定）。
+- **Windows 任务栏控件**：运行 `gemini-bridge app` 后默认在后台运行。点击主任务栏通知区左侧的 **Bridge** 管理连接和隧道，右击可启停服务或退出。胶囊覆盖在水平任务栏的空白处，空间不足时缩成状态点或隐藏。控制台按需加载，通过同进程桥接复用本机控制面，不额外暴露 HTTP 控制端口。支持 `tunnel` / `serve`、Cloudflare Named Tunnel 固定域名以及 256 位私密网址直连模式。需要直接打开窗口时可用 `gemini-bridge app --no-tray`。
+  - 任务栏胶囊用「执行了一条命令」等短句显示操作。空闲悬停时胶囊轻微放大。执行中、刚结束、待审批或服务异常时悬停可查看详情，鼠标移入卡片后可继续阅读。单击胶囊打开服务卡片，再点一次、点 × 或点击卡片外部即可收回。
+  - 新连接配对成功后可命名或跳过，之后可在灵动岛的「更多设置」修改。网页会话首次绑定后，右下角会提示为这个会话起名。审批通知和详情显示「会话名 · 连接名」，跳过命名则显示会话编号。没有会话标识的请求仅显示连接名。
+  - 新配对和待审批操作会从屏幕右下角滑入提醒。同类请求合并显示，点击卡片可核对配对码或查看审批详情。点 × 只关闭提醒。从通知打开的详情卡点击外部会保留，最后一条待审批请求处理完后自动关闭。
+  - Gemini 客户端无法跳转授权时，可在「连接与配对」启用私密网址。也可通过网页灵动岛的「更多设置」更改下次启动 Bridge 应用时使用的授权方式。仅用网页版可忽略此项。请勿分享私密网址。
+  - **Windows 桌面灵动岛**与网页共用首页胶囊和对话底栏。鼠标悬停展开，未连接时点「配对 Gemini」，已连接时点「激活」。如在 Gemini 自定义过连接名称，请先在「设置 → 更多设置」填入相同名称。桌面端通过 Windows 辅助功能识别前台 Gemini 输入框，请在输入文字前激活，检查填入的会话凭证后自行发送。已有草稿会保留，无法识别时可手动输入 `@` 选择连接。
+  - 灵动岛跟随 Gemini 侧栏和输入框，拖动可固定位置，右击恢复自动跟随。最小化时飞向任务栏状态点。审批队列可能包含其他本机连接的请求，请核对来源和项目。
 
 ---
 
@@ -71,7 +77,7 @@ irm https://raw.githubusercontent.com/Sword-New-New/Gemini-Bridge/main/scripts/b
 默认会同时装好 **桌面审批伴侣 + 桌面快捷方式 + `cloudflared` + 预注册的浏览器扩展目录**（`%LOCALAPPDATA%\GeminiBridge\extension\chromium`）：
 - **使用官方 Windows Gemini 桌面客户端**：直接双击桌面上的 **Gemini Bridge** 快捷方式，界面内添加项目目录、启动隧道并复制 `/mcp` 地址即可，无需安装浏览器扩展。
 - **使用 Chrome / Edge / Brave 网页版**：打开 `chrome://extensions`（或 `edge://extensions`）→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选中终端打印的 `%LOCALAPPDATA%\GeminiBridge\extension\chromium` 目录即可生效（无需复制扩展 ID，也无需重跑脚本）。
-- 如需顺带安装网页截图插件，先执行 `$env:GEMINI_BRIDGE_WEB = '1'` 再运行上方命令；如需指定版本，可设置 `$env:GEMINI_BRIDGE_VERSION = 'v0.2.5'`。
+- 如需顺带安装网页截图插件，先执行 `$env:GEMINI_BRIDGE_WEB = '1'` 再运行上方命令；如需指定版本，可设置 `$env:GEMINI_BRIDGE_VERSION = 'v0.2.8'`。
 
 ### Linux / macOS
 
@@ -148,18 +154,20 @@ bash scripts/install.sh --godot
 gemini-bridge add /path/to/your-project
 
 # 一键同时启动本机服务与免费临时 HTTPS 隧道
-# （默认先试 Cloudflare Quick Tunnel，若未装 cloudflared 或遇 429 自动降级到 localhost.run SSH 隧道）
 gemini-bridge tunnel
-
-# 也可显式指定临时隧道提供方：auto | cloudflare | localhost.run
-gemini-bridge tunnel --tunnel-provider localhost.run
 ```
+
+Bridge 会先启动本地 MCP 服务。Cloudflare 临时隧道返回 HTTP 429 时，依次等待 1、5、15、30、60 分钟再试，之后每小时重试一次。如果 cloudflared 提供了更长的 Retry-After 等待时间，则按该时间重试。重启会保留冷却进度。公网 HTTPS 地址可用后，Gemini 才能远程连接。
+
+**可选的 Tailscale Funnel** 适合希望保留网址的用户。先[安装 Tailscale](https://tailscale.com/download) 并在客户端登录。点击任务栏 Bridge，选择 `tunnel` →「公网隧道」→「Tailscale Funnel」，然后启动或应用并重启。命令行也可以运行 `gemini-bridge tunnel --tunnel-provider tailscale`。
+
+首次使用时，按提示在 Tailscale 官方页面授权。Funnel 会把 MCP 服务开放到公网，访问仍需通过 Bridge 的 OAuth 或私密网址验证。请勿分享私密网址。设备名和网络域名不变时可继续使用原来的 `.ts.net` 地址。Bridge 停止时关闭自己启动的 Funnel，保留 Tailscale 登录状态。若已有 Serve 或 Funnel 使用 443 端口，Bridge 会保留原配置并提示冲突。详见 [Funnel 使用条件](https://tailscale.com/docs/features/tailscale-funnel)。
 
 Windows 登记项目时可用 `gemini-bridge add "D:\我的项目"`（服务运行中也可直接在扩展或桌面伴侣界面动态增删工作区）。临时隧道重启后 `/mcp` 地址会变化，需要在 Gemini 中更新连接；**已有旧聊天无需重开，支持自动/一键会话凭证重绑**：重新连接后，在原聊天打开或点击「填入凭证」/「激活工具」即可自动把该聊天的原凭证、会话收紧模式和已绑定的工作区平滑重绑到新连接。
 
 打开 Gemini 网页端 **左侧边栏 → 更多/设置 → 关联应用 → 自定义**（直达链接：`https://gemini.google.com/apps`），将终端打印的 `/mcp` HTTPS 地址填入 MCP 连接配置；首次配对时按提示在终端执行一次 `gemini-bridge approve <配对码>` 完成本机确认，刷新 Gemini 页面后浮岛控制条自动亮绿灯即可使用。
 
-> 如你有自己的 HTTPS 反向代理或仅需纯回环监听，可改用 `gemini-bridge serve --origin https://your-domain.example`；若免费临时隧道遇到 **429 限流**且希望长期使用**固定公网域名**（免每次重启更换地址，而非仅用 `localhost.run` 临时降级），可在 `tunnel` / `app` 传入 `--tunnel-token <TOKEN> --origin https://your-domain.example`（完整图文步骤与避坑指南见 [Cloudflare Named Tunnel 固定域名接入指南](docs/CLOUDFLARE_NAMED_TUNNEL.md)）。
+> 如你有自己的 HTTPS 反向代理或仅需纯回环监听，可改用 `gemini-bridge serve --origin https://your-domain.example`；若免费临时隧道遇到 **429 限流**且希望长期使用**固定公网域名**（免每次重启更换地址），可在 `tunnel` / `app` 传入 `--tunnel-token <TOKEN> --origin https://your-domain.example`（完整图文步骤与避坑指南见 [Cloudflare Named Tunnel 固定域名接入指南](docs/CLOUDFLARE_NAMED_TUNNEL.md)）。
 > 使用官方桌面客户端时，可直接运行 `gemini-bridge app`（或双击桌面快捷方式）打开独立审批伴侣（目前主要面向 Windows，Linux 仍推荐浏览器扩展），在界面内静默启停 `tunnel` / `serve`、按需勾选「兼容客户端授权（私密网址，免浏览器跳转）」并一键复制 MCP 网址完成绑定。请注意不要将本机状态目录同步到网盘，Named Tunnel 令牌建议优先通过 `GEMINI_BRIDGE_TUNNEL_TOKEN` 环境变量传入；更多命令行与回归测试说明详见 [backend/README.md](backend/README.md)。
 
 ### 4. 在新对话中一键激活与验证
@@ -172,6 +180,21 @@ Gemini 网页端为了节省上下文，新开对话时默认不会自动挂载�
 > **工具说明与可选规范**：MCP 服务端已内置中英文工具说明，会话挂载工具后会引导模型优先操作本机项目目录并按顺序使用只读探查、补丁编辑与审批查询；如果你还希望固定模型的代码协作习惯，可按需参考可选规范模板 [skills/gemini-bridge-local-code/SKILL.md](skills/gemini-bridge-local-code/SKILL.md)（用于规范调用顺序，不替代新会话的激活挂载）。
 
 ---
+
+## 排查 Gemini 连接失败
+
+用 `gemini-bridge app` 启动服务，在桌面伴侣展开「连接与配对 → 连接诊断」。记下时间，在 Gemini 点击「下一步」，等几秒后点「复制脱敏日志」。只需反馈对应时间段的记录，无需发送私密网址或配对码。
+
+日志按本机时间倒序显示最近 50 条 MCP 和 OAuth 请求，停服前请先复制。记录仅保存在当前服务内存中，单独启动的 `gemini-bridge desktop` 无法读取其他进程的记录。耗时截至响应头发出，HTTP 200 仍可能包含工具调用错误。
+
+| 观察结果 | 建议检查 |
+| --- | --- |
+| 没有新增记录 | 核对当前网址、隧道和公网可达性。尚未返回响应头的请求也可能暂时看不到 |
+| 私密网址 HEAD 返回 405 | 确认运行的是包含探测修复的版本。有效私密网址的 HEAD 和普通 GET 应返回 200，SSE 请求仍由 MCP 服务处理 |
+| 307 / 404 | 核对末尾斜杠、路径和私密令牌 |
+| 401 | OAuth 流程中可能是正常的认证挑战，继续看后续请求 |
+| 403 / 406 / 421 | 分别检查 Origin、Accept、Host |
+| initialize 和 tools/list 均为 200 | 结合 Gemini 错误信息继续检查协议响应和后续关联步骤 |
 
 ## 本地无后端预览（开发与设计验收）
 

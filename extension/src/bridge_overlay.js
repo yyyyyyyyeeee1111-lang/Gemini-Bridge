@@ -4,7 +4,15 @@
 // 3. 设置卡片：每次打开默认只显示摘要（「审批 / 完全放开」+「自动跳过网页自带确认卡」开关 + 折叠的「更多设置」）；
 //    开启「完全放开」或「自动跳过网页自带确认卡」均弹出统一的勾选确认框，打钩后才可点确认。
 
+import { orbitDuration, orbitStops, slideFrame, liquidFrame, capsuleOutline, flightAxis, flightScale } from "./island_motion.js";
 import { scanGeminiConsentCards } from "./consent_detector.js";
+import {
+  TurnProgressTracker,
+  buildDisplayTimeline,
+  formatElapsedDuration,
+  formatToolDuration,
+  formatToolRowTitle,
+} from "./turn_progress.js";
 import {
   LANG_OPTIONS,
   getLang,
@@ -54,6 +62,14 @@ const OWNER_NOTE_STATUS_META = {
   delivered: { labelKey: "overlay.noteStatus.delivered", tone: "ok" },
   cancelled: { labelKey: "overlay.noteStatus.cancelled", tone: "neutral" },
   expired: { labelKey: "overlay.noteStatus.expired", tone: "neutral" },
+};
+
+const PROGRESS_STAGE_META = {
+  explore: { labelKey: "overlay.progressStage.explore", tone: "cobalt" },
+  plan: { labelKey: "overlay.progressStage.plan", tone: "cobalt" },
+  edit: { labelKey: "overlay.progressStage.edit", tone: "warn" },
+  verify: { labelKey: "overlay.progressStage.verify", tone: "ok" },
+  blocked: { labelKey: "overlay.progressStage.blocked", tone: "danger" },
 };
 
 const SESSION_MODE_OPTIONS = [
@@ -269,6 +285,11 @@ function actionIconName(action) {
   return "terminal";
 }
 
+function orbitGradient(high) {
+  const stops = orbitStops(high).map(([degree, ...rgba]) => `rgba(${rgba.join(", ")}) ${degree}deg`);
+  return `conic-gradient(from 0deg, ${stops.join(", ")})`;
+}
+
 const OVERLAY_CSS = `
 :host {
   all: initial;
@@ -410,16 +431,7 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
  * ======================================================== */
 .gb-approval {
   --orbit-dur: 5.6s;
-  --orbit-grad: conic-gradient(
-    from 0deg,
-    rgba(62, 118, 255, 0.14) 0deg,
-    rgba(62, 118, 255, 0.16) 195deg,
-    rgba(59, 113, 243, 0.56) 248deg,
-    rgba(104, 162, 255, 0.88) 286deg,
-    rgba(168, 208, 255, 0.98) 312deg,
-    rgba(68, 126, 255, 0.62) 338deg,
-    rgba(62, 118, 255, 0.14) 360deg
-  );
+  --orbit-grad: ${orbitGradient(false)};
   position: relative;
   isolation: isolate;
   border-radius: 18px;
@@ -431,21 +443,19 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   animation: gb-enter 160ms cubic-bezier(0.2, 0.85, 0.25, 1);
 }
 
+:host([data-review-only]) .gb-approval {
+  box-shadow: none;
+  animation: none;
+  overflow: clip;
+}
+:host([data-review-only]) .gb-approval-halo { display: none; }
+
 .gb-approval[data-status="running"] {
   --orbit-dur: 3.4s;
 }
 
 .gb-approval[data-risk="high"] {
-  --orbit-grad: conic-gradient(
-    from 0deg,
-    rgba(235, 92, 82, 0.14) 0deg,
-    rgba(235, 92, 82, 0.16) 195deg,
-    rgba(229, 73, 63, 0.58) 248deg,
-    rgba(244, 128, 118, 0.88) 286deg,
-    rgba(255, 184, 176, 0.96) 312deg,
-    rgba(235, 92, 82, 0.62) 338deg,
-    rgba(235, 92, 82, 0.14) 360deg
-  );
+  --orbit-grad: ${orbitGradient(true)};
 }
 
 .gb-approval-halo,
@@ -1891,17 +1901,8 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
  * 3. 输入框下方精致浮岛单行控制条 + 同款旋转流光光晕（调用 MCP 时亮起）
  * ======================================================== */
 .gb-bar-shell {
-  --bar-orbit-dur: 3.4s;
-  --bar-orbit-grad: conic-gradient(
-    from 0deg,
-    rgba(62, 118, 255, 0.14) 0deg,
-    rgba(62, 118, 255, 0.16) 195deg,
-    rgba(59, 113, 243, 0.56) 248deg,
-    rgba(104, 162, 255, 0.88) 286deg,
-    rgba(168, 208, 255, 0.98) 312deg,
-    rgba(68, 126, 255, 0.62) 338deg,
-    rgba(62, 118, 255, 0.14) 360deg
-  );
+  --bar-orbit-dur: ${orbitDuration(false)}ms;
+  --bar-orbit-grad: ${orbitGradient(false)};
   position: relative;
   isolation: isolate;
   width: 100%;
@@ -1909,21 +1910,36 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   padding: 1.5px;
 }
 
+.gb-bar-shell[data-liquid] .gb-bar {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  transition: none !important;
+  transform: translateX(var(--gb-drift));
+}
+.gb-bar-shell[data-liquid] {
+  filter: drop-shadow(0 3px 5px rgba(0,0,0,.16));
+}
+.gb-bar-shell[data-liquid]::before {
+  content: "";
+  position: absolute;
+  inset: 0 var(--gb-bleed);
+  pointer-events: none;
+  background: var(--bg);
+  clip-path: var(--gb-outline);
+}
+.gb-bar-shell[data-liquid]:has(.gb-bar[data-island="true"])::before {
+  background: #090a0e;
+}
+.gb-root[data-theme="light"] .gb-bar-shell[data-liquid]::before {
+  background: white;
+}
 .gb-bar-shell[data-call-mode="pending"] {
-  --bar-orbit-dur: 5.6s;
+  --bar-orbit-dur: ${orbitDuration(true)}ms;
 }
 
 .gb-bar-shell[data-risk="high"] {
-  --bar-orbit-grad: conic-gradient(
-    from 0deg,
-    rgba(235, 92, 82, 0.14) 0deg,
-    rgba(235, 92, 82, 0.16) 195deg,
-    rgba(229, 73, 63, 0.58) 248deg,
-    rgba(244, 128, 118, 0.88) 286deg,
-    rgba(255, 184, 176, 0.96) 312deg,
-    rgba(235, 92, 82, 0.62) 338deg,
-    rgba(235, 92, 82, 0.14) 360deg
-  );
+  --bar-orbit-grad: ${orbitGradient(true)};
 }
 
 .gb-bar-halo,
@@ -2408,6 +2424,7 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   background: var(--ok);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent);
 }
+.gb-dot[data-s="waiting"] { background: var(--warn); }
 .gb-dot[data-s="calling"] {
   background: var(--cobalt);
   animation: gb-live-pulse 1.5s ease-out infinite;
@@ -2979,6 +2996,104 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   gap: 10px;
 }
 
+.gb-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+}
+
+.gb-progress-box[data-attention="true"] {
+  border-color: var(--warn);
+}
+
+.gb-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gb-progress-tags {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.gb-progress-summary {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.gb-progress-plan {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.gb-progress-plan-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-sec);
+  line-height: 1.4;
+}
+
+.gb-progress-plan-item[data-status="done"] {
+  color: var(--ink-muted);
+  text-decoration: line-through;
+}
+
+.gb-progress-plan-item[data-status="in_progress"] {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.gb-progress-plan-item[data-status="blocked"] {
+  color: var(--danger);
+}
+
+.gb-progress-history {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.gb-progress-history summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.gb-progress-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 5px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+}
+
+.gb-progress-history-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-sec);
+}
+
 .gb-notes-bar {
   display: flex;
   align-items: center;
@@ -3334,7 +3449,62 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   opacity: 0.5;
   cursor: default;
 }
+.gb-connection-form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.gb-connection-form input { flex:1; min-width:0; }
+.gb-connection-form small:not(:empty) { width:100%; color:var(--danger); }
+.gb-source { font-size:12px; font-weight:600; overflow-wrap:anywhere; unicode-bidi:plaintext; }
+@media (prefers-reduced-transparency: no-preference) and (forced-colors: none) {
+  @supports (backdrop-filter: blur(1px)) {
+    .gb-root :is(.gb-drawer,.gb-approval-body,.gb-connector-picker,.gb-toast,.gb-bar-shell:not([data-liquid]) .gb-bar) {
+      background:linear-gradient(135deg,#ffffff14,transparent 65%),color-mix(in srgb,var(--bg) 79%,transparent);
+      backdrop-filter:blur(24px) saturate(165%);
+      box-shadow:inset 0 1px #ffffff35,0 10px 32px #0f19341a,0 2px 5px #0f19340a;
+    }
+    .gb-root .gb-box { background:color-mix(in srgb,var(--bg) 58%,transparent); }
+  }
+}
 `;
+
+export function connectionNameForm(connection, tr, save, done, prompt = false) {
+  const form = document.createElement("form");
+  form.className = "gb-connection-form";
+  const input = document.createElement("input");
+  input.className = "gb-ws-input";
+  input.setAttribute("aria-label", typeof connection.id === "number" ? tr("session.label", { number: connection.id }) : tr("connection.label"));
+  input.placeholder = connection.label || tr("connection.label");
+  input.autocomplete = "off";
+  input.required = true;
+  const submit = document.createElement("button");
+  submit.className = "gb-btn-primary";
+  submit.textContent = tr("connection.save");
+  const skip = document.createElement("button");
+  skip.type = "button";
+  skip.textContent = tr("connection.skip");
+  const error = document.createElement("small");
+  error.setAttribute("role", "alert");
+  async function commit(value) {
+    if (submit.disabled) return;
+    skip.disabled = submit.disabled = true;
+    try {
+      await save(connection.id, value);
+      input.value = "";
+      await done();
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      skip.disabled = submit.disabled = false;
+    }
+  }
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    commit(input.value);
+  });
+  skip.addEventListener("click", () => commit(""));
+  form.append(input);
+  if (prompt) form.append(skip);
+  form.append(submit, error);
+  return form;
+}
 
 export function compareReleaseVersions(a, b) {
   const parse = (raw) => {
@@ -5449,6 +5619,14 @@ export function isExtensionContextInvalidated(err) {
 }
 
 export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
+  const desktop = transport.mode === "desktop";
+  const toolbarOnly = desktop && transport.toolbarOnly;
+  let toolbarLayout = null;
+  let toolbarFlight = null;
+  let boundsFrame = 0;
+  let lastBounds = "";
+  let connectorVersion = 0;
+  let readingConnector = false;
   const state = {
     theme,
     dashboard: null,
@@ -5472,6 +5650,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     allowMenuItemId: null, // 当前展开分裂放行菜单的审批 id
 
     drawerTab: null, // null | "settings" | "records" | "notes" | "setup"
+    nameDrafts: new Map(),
     moreSettingsOpen: false, // 每次打开设置卡片强制回到 false（默认只显示摘要）
     projectMenuOpen: false,
     islandExpanded: false, // 首页顶部灵动岛默认收拢，悬停/点击时展开
@@ -5515,6 +5694,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     // 是否自动跳过网页权限确认
     skipWebConsent: false,
     completionNotificationsEnabled: transport.completionNotificationsEnabled === true,
+    // 有自定义进度条时按需隐藏 Gemini 原生思考/步骤区（默认开启，纯聊天自动保留原生）
+    replaceNativeSteps: transport.replaceNativeSteps !== false,
     // 整盘访问（盘符根项目）放行开关状态：开启需二次确认，切换请求进行中时置 saving
     driveRootsConfirm: false,
     driveRootsSaving: false,
@@ -5592,6 +5773,37 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
   }
 
+  let unsubReplaceNativeSteps = null;
+  if (typeof transport.getReplaceNativeSteps === "function") {
+    Promise.resolve(transport.getReplaceNativeSteps())
+      .then((enabled) => {
+        if (destroyed) return;
+        const nextVal = enabled !== false;
+        if (nextVal !== state.replaceNativeSteps) {
+          state.replaceNativeSteps = nextVal;
+          renderTop();
+          syncInlineProgressCard(true);
+        }
+      })
+      .catch(() => {});
+  } else if (transport.mode !== "extension" && typeof transport.replaceNativeSteps !== "boolean") {
+    try {
+      const saved = localStorage.getItem("gemini_bridge_replace_native_steps_v1");
+      if (saved === "0") state.replaceNativeSteps = false;
+      else if (saved === "1") state.replaceNativeSteps = true;
+    } catch {}
+  }
+  if (typeof transport.onReplaceNativeStepsChange === "function") {
+    unsubReplaceNativeSteps = transport.onReplaceNativeStepsChange((nextVal) => {
+      if (destroyed) return;
+      const enabled = nextVal !== false;
+      if (enabled === state.replaceNativeSteps) return;
+      state.replaceNativeSteps = enabled;
+      renderTop();
+      syncInlineProgressCard(true);
+    });
+  }
+
   const defaultConnectorName = normalizeConnectorName(transport.defaultConnectorName || "Gemini Bridge") || "Gemini Bridge";
   state.connectorNameDraft = defaultConnectorName;
 
@@ -5614,7 +5826,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         localStorage.setItem("gemini_bridge_connector_name", cleaned);
       } catch {}
     }
-    if (effectiveConnectorName() !== previousName) scanWebConsent();
+    if (!desktop && effectiveConnectorName() !== previousName) scanWebConsent();
   }
 
   let unsubConnectorStorage = null;
@@ -5656,6 +5868,27 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
   }
 
+  if (toolbarOnly && !unsubConnectorStorage) {
+    const onStorage = (e) => {
+      if (destroyed) return;
+      if (e.key === "gb.desktop.connection") {
+        state.preferredConnectionId = e.newValue || "";
+        state.selectedConnectionId = "";
+        syncPolicySelection(true);
+        renderBottom();
+        return;
+      }
+      if (e.key !== "gemini_bridge_connector_name") return;
+      state.connectorName = normalizeConnectorName(e.newValue || "");
+      state.connectorDraftActive = false;
+      connectorVersion++;
+      renderBottom();
+      readDesktopConnector();
+    };
+    window.addEventListener("storage", onStorage);
+    unsubConnectorStorage = () => window.removeEventListener("storage", onStorage);
+  }
+
   // 注入轻量接管隐藏样式：被正上方流光卡片接管的原卡直接不占位置，点击瞬间离屏实体盒确保事件生效；
   // 一键激活工具期间临时静默隐藏原生 @ 菜单（保留几何与点击性，肉眼零闪烁）；
   // 回复内本机路径旁轻量「打开位置」小图标按钮样式（深浅色通用，不干扰正文选中复制）
@@ -5666,6 +5899,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     hijackStyle.textContent =
       '[data-gb-hijacked="1"]{display:none !important;}' +
       '[data-gb-file-cards-hidden="1"]{display:none !important;}' +
+      '[data-gb-native-steps-hidden="1"]{display:none !important;}' +
       '[data-gb-hijacked="clicking"]{position:fixed !important;left:-9999px !important;top:-9999px !important;opacity:0 !important;pointer-events:none !important;}' +
       '[data-gb-chat-scroller="1"]::after{content:"";display:block;width:100%;height:var(--gb-chat-clearance,0px);flex:0 0 auto;pointer-events:none;}' +
       '[data-gb-activating-mention="1"] .cdk-overlay-container,[data-gb-activating-mention="1"] .cdk-overlay-pane,[data-gb-activating-mention="1"] [role="menu"],[data-gb-activating-mention="1"] [role="listbox"]{opacity:0 !important;pointer-events:none !important;transition:none !important;animation:none !important;}' +
@@ -5687,7 +5921,133 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       '.gb-file-card-btn[data-state="ok"]{color:#1ea362 !important;}' +
       '.gb-file-card-btn[data-state="error"]{color:#d93829 !important;}' +
       '.gb-file-card-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 auto;}' +
-      '.gb-file-card-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px;}';
+      '.gb-file-card-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px;}' +
+      '.gb-inline-progress{box-sizing:border-box;width:100%;max-width:100%;margin:0 0 14px;color:#202124;font-family:"Google Sans","Inter","Noto Sans CJK SC",system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.5;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress,body.dark-theme .gb-inline-progress{color:#e3e3e3;}' +
+      '.gb-inline-progress-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:28px;}' +
+      '.gb-inline-progress-conv-btn{display:inline-flex;align-items:center;gap:5px;padding:3px 4px 3px 0;border:none;border-radius:8px;background:transparent;color:inherit;opacity:.62;cursor:pointer;font:400 13px/1.4 inherit;transition:opacity .15s ease;}' +
+      '.gb-inline-progress-conv-btn:hover{opacity:.92;}' +
+      '.gb-inline-progress[data-conv-open="true"] .gb-inline-progress-conv-btn{opacity:.82;}' +
+      '.gb-inline-progress-chevron{display:inline-block;font-size:13px;line-height:1;transition:transform .22s cubic-bezier(.22,1,.36,1);}' +
+      '.gb-inline-progress[data-conv-expanded="true"] .gb-inline-progress-chevron{transform:rotate(90deg);}' +
+      '.gb-inline-progress-steps-btn{display:inline-flex;align-items:center;gap:6px;padding:3px 10px 3px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.14);background:transparent;color:inherit;opacity:.78;cursor:pointer;font:450 12.5px/1.35 inherit;transition:background-color .16s ease,border-color .16s ease,opacity .16s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-steps-btn,body.dark-theme .gb-inline-progress-steps-btn{border-color:rgba(255,255,255,.14);}' +
+      '.gb-inline-progress-steps-btn:hover{opacity:1;background:rgba(15,23,42,.05);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-steps-btn:hover,body.dark-theme .gb-inline-progress-steps-btn:hover{background:rgba(255,255,255,.06);}' +
+      '.gb-inline-progress[data-steps-open="true"] .gb-inline-progress-steps-btn{opacity:1;background:rgba(15,23,42,.07);border-color:rgba(15,23,42,.22);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-steps-open="true"] .gb-inline-progress-steps-btn,body.dark-theme .gb-inline-progress[data-steps-open="true"] .gb-inline-progress-steps-btn{background:rgba(255,255,255,.09);border-color:rgba(255,255,255,.22);}' +
+      '.gb-inline-progress-ring{width:9px;height:9px;border-radius:999px;border:2px solid #4285f4;box-sizing:border-box;flex:0 0 auto;transition:border-color .2s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-ring,body.dark-theme .gb-inline-progress-ring{border-color:#60a5fa;}' +
+      '.gb-inline-progress[data-all-done="true"] .gb-inline-progress-ring{border-color:#34a853;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-all-done="true"] .gb-inline-progress-ring,body.dark-theme .gb-inline-progress[data-all-done="true"] .gb-inline-progress-ring{border-color:#4ade80;}' +
+      '.gb-inline-progress[data-attention="true"] .gb-inline-progress-ring,.gb-inline-progress[data-stage="blocked"] .gb-inline-progress-ring{border-color:#f59e0b;}' +
+      '.gb-inline-progress-attn{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11.5px;font-weight:500;background:rgba(217,119,6,.15);color:#b45309;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-attn,body.dark-theme .gb-inline-progress-attn{background:rgba(245,158,11,.18);color:#fbbf24;}' +
+      '.gb-inline-progress-native-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border-radius:7px;border:none;background:transparent;color:inherit;opacity:.52;cursor:pointer;transition:opacity .15s ease,background-color .15s ease,color .15s ease;}' +
+      '.gb-inline-progress-native-btn:hover{opacity:.92;background:rgba(15,23,42,.06);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-native-btn:hover,body.dark-theme .gb-inline-progress-native-btn:hover{background:rgba(255,255,255,.08);}' +
+      '.gb-inline-progress-native-btn[aria-pressed="true"]{opacity:1;color:#1a73e8;background:rgba(66,133,244,.12);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-native-btn[aria-pressed="true"],body.dark-theme .gb-inline-progress-native-btn[aria-pressed="true"]{color:#93c5fd;background:rgba(96,165,250,.16);}' +
+      '.gb-inline-progress-steps-card .gb-inline-progress-native-btn{position:absolute;top:8px;right:8px;}' +
+      '.gb-inline-progress-section{display:grid;grid-template-rows:0fr;opacity:0;pointer-events:none;transition:grid-template-rows .24s cubic-bezier(.22,1,.36,1),opacity .18s ease,margin-top .24s cubic-bezier(.22,1,.36,1);}' +
+      '.gb-inline-progress-section-inner{overflow:hidden;min-height:0;}' +
+      '.gb-inline-progress[data-steps-open="true"] .gb-inline-progress-steps-sec{grid-template-rows:1fr;opacity:1;pointer-events:auto;margin-top:8px;}' +
+      '.gb-inline-progress[data-conv-open="true"] .gb-inline-progress-conv-sec{grid-template-rows:1fr;opacity:1;pointer-events:auto;margin-top:10px;}' +
+      '.gb-inline-progress-steps-card{position:relative;overflow:hidden;padding:11px 14px;border-radius:14px;border:1px solid rgba(15,23,42,.11);background:rgba(15,23,42,.022);box-shadow:inset 0 1px 0 rgba(255,255,255,.65);}' +
+      '.gb-inline-progress-steps-card::after{content:"";position:absolute;left:12%;right:12%;bottom:0;height:1px;pointer-events:none;background:linear-gradient(90deg,transparent 0%,rgba(66,133,244,.32) 50%,transparent 100%);opacity:.45;transition:opacity .25s ease;}' +
+      '.gb-inline-progress-steps-card[data-has-native-btn="1"]{padding-right:38px;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-steps-card,body.dark-theme .gb-inline-progress-steps-card{border-color:rgba(255,255,255,.11);background:linear-gradient(180deg,rgba(255,255,255,.036) 0%,rgba(255,255,255,.018) 100%);box-shadow:inset 0 1px 0 rgba(255,255,255,.07);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-live="true"] .gb-inline-progress-steps-card::after,body.dark-theme .gb-inline-progress[data-live="true"] .gb-inline-progress-steps-card::after{background:linear-gradient(90deg,transparent 0%,rgba(96,165,250,.55) 50%,transparent 100%);opacity:.85;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-all-done="true"] .gb-inline-progress-steps-card::after,body.dark-theme .gb-inline-progress[data-all-done="true"] .gb-inline-progress-steps-card::after{background:linear-gradient(90deg,transparent 0%,rgba(74,222,128,.45) 50%,transparent 100%);opacity:.7;}' +
+      '.gb-inline-progress-plan{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;}' +
+      '.gb-inline-progress-plan-item{display:flex;align-items:flex-start;gap:9px;font-size:13.5px;line-height:1.45;color:inherit;opacity:.86;}' +
+      '.gb-inline-progress-plan-item[data-status="done"]{opacity:.62;}' +
+      '.gb-inline-progress-plan-item[data-status="in_progress"]{opacity:1;font-weight:500;}' +
+      '.gb-inline-progress-plan-item[data-status="blocked"]{color:#f28b82;opacity:1;}' +
+      '.gb-inline-progress-plan-ico{position:relative;width:16px;height:16px;margin-top:2px;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;}' +
+      '.gb-inline-progress-conv-list{display:flex;flex-direction:column;gap:10px;padding:2px 0 4px;}' +
+      '.gb-inline-progress-msg{margin:0;font-size:14px;line-height:1.68;color:inherit;opacity:.9;word-break:break-word;}' +
+      '.gb-inline-progress-msg code{padding:1px 5px;border-radius:5px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:rgba(15,23,42,.07);color:inherit;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-msg code,body.dark-theme .gb-inline-progress-msg code{background:rgba(255,255,255,.09);color:#93c5fd;}' +
+      '.gb-inline-progress-tool{border-radius:10px;border:1px solid rgba(15,23,42,.1);background:rgba(15,23,42,.018);transition:border-color .16s ease,background-color .16s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool,body.dark-theme .gb-inline-progress-tool{border-color:rgba(255,255,255,.11);background:rgba(255,255,255,.022);}' +
+      '.gb-inline-progress-tool-head{width:100%;display:flex;align-items:center;gap:8px;padding:6px 10px;border:none;border-radius:10px;background:transparent;color:inherit;cursor:pointer;text-align:left;font:400 12.5px/1.4 inherit;transition:background-color .14s ease;}' +
+      '.gb-inline-progress-tool-head:hover{background:rgba(15,23,42,.04);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool-head:hover,body.dark-theme .gb-inline-progress-tool-head:hover{background:rgba(255,255,255,.045);}' +
+      '.gb-inline-progress-tool-dot{width:7px;height:7px;border-radius:999px;flex:0 0 auto;background:#34a853;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool-dot,body.dark-theme .gb-inline-progress-tool-dot{background:#4ade80;}' +
+      '.gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot{background:#4285f4;box-shadow:0 0 0 3px rgba(66,133,244,.22);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot,body.dark-theme .gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot{background:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,250,.22);}' +
+      '.gb-inline-progress-tool[data-status="failed"] .gb-inline-progress-tool-dot,.gb-inline-progress-tool[data-status="denied"] .gb-inline-progress-tool-dot{background:#ea4335;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool[data-status="failed"] .gb-inline-progress-tool-dot,body.dark-theme .gb-inline-progress-tool[data-status="failed"] .gb-inline-progress-tool-dot,:root[data-gb-theme="dark"] .gb-inline-progress-tool[data-status="denied"] .gb-inline-progress-tool-dot,body.dark-theme .gb-inline-progress-tool[data-status="denied"] .gb-inline-progress-tool-dot{background:#f87171;}' +
+      '.gb-inline-progress-tool[data-status="cancelled"] .gb-inline-progress-tool-dot,.gb-inline-progress-tool[data-status="interrupted"] .gb-inline-progress-tool-dot{background:currentColor;opacity:.4;}' +
+      '.gb-inline-progress-tool-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.86;}' +
+      '.gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-title{opacity:1;font-weight:500;}' +
+      '.gb-inline-progress-tool-meta{flex:0 0 auto;font-size:11.5px;opacity:.55;white-space:nowrap;}' +
+      '.gb-inline-progress-tool-chev{flex:0 0 auto;font-size:12px;line-height:1;opacity:.55;transition:transform .2s cubic-bezier(.22,1,.36,1);}' +
+      '.gb-inline-progress-tool[data-open="true"] .gb-inline-progress-tool-chev{transform:rotate(90deg);}' +
+      '.gb-inline-progress-tool-body{display:grid;grid-template-rows:0fr;opacity:0;pointer-events:none;transition:grid-template-rows .22s cubic-bezier(.22,1,.36,1),opacity .16s ease;}' +
+      '.gb-inline-progress-tool[data-open="true"] .gb-inline-progress-tool-body{grid-template-rows:1fr;opacity:1;pointer-events:auto;}' +
+      '.gb-inline-progress-tool-body-inner{overflow:hidden;min-height:0;}' +
+      '.gb-inline-progress-tool-detail{padding:0 10px 8px 25px;font-size:12px;line-height:1.5;opacity:.75;word-break:break-word;display:flex;flex-direction:column;gap:4px;}' +
+      '.gb-inline-progress-tool-detail-meta{font-size:11.5px;opacity:.72;}' +
+      '.gb-inline-progress-tool-sublist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;}' +
+      '.gb-inline-progress-tool-subitem{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12px;line-height:1.45;}' +
+      '@keyframes gbProgPulse{0%{box-shadow:0 0 0 0 rgba(66,133,244,.46);}70%{box-shadow:0 0 0 6px rgba(66,133,244,0);}100%{box-shadow:0 0 0 0 rgba(66,133,244,0);}}' +
+      '@keyframes gbProgPulseDark{0%{box-shadow:0 0 0 0 rgba(96,165,250,.5);}70%{box-shadow:0 0 0 6px rgba(96,165,250,0);}100%{box-shadow:0 0 0 0 rgba(96,165,250,0);}}' +
+      '@keyframes gbProgSlideIn{0%{opacity:0;transform:translateY(8px);}100%{opacity:1;transform:translateY(0);}}' +
+      '@keyframes gbProgDotBreathe{0%,100%{transform:scale(.76);opacity:.62;}50%{transform:scale(1.18);opacity:1;}}' +
+      '@keyframes gbProgRingBreathe{0%,100%{transform:scale(.94);opacity:.48;}50%{transform:scale(1.04);opacity:1;}}' +
+      '@keyframes gbProgMorphShrink{0%{transform:scale(1);opacity:1;}100%{transform:scale(.12);opacity:0;}}' +
+      '@keyframes gbProgMorphExpand{0%{transform:scale(.15);opacity:0;}68%{transform:scale(1.08);opacity:1;}100%{transform:scale(1);opacity:1;}}' +
+      '@keyframes gbProgCheckDraw{0%{stroke-dashoffset:14;}100%{stroke-dashoffset:0;}}' +
+      '@keyframes gbProgHorizonPulse{0%{opacity:.55;transform:scaleX(.92);}32%{opacity:1;transform:scaleX(1);}100%{opacity:.68;transform:scaleX(1);}}' +
+      '.gb-inline-progress[data-live="true"] .gb-inline-progress-ring{animation:gbProgPulse 1.8s ease-out infinite;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-live="true"] .gb-inline-progress-ring,body.dark-theme .gb-inline-progress[data-live="true"] .gb-inline-progress-ring{animation:gbProgPulseDark 1.8s ease-out infinite;}' +
+      '.gb-inline-progress-plan-item[data-status="in_progress"]{padding:4px 8px;margin:-4px -8px;border-radius:8px;background:rgba(66,133,244,.07);transition:background-color .2s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-plan-item[data-status="in_progress"],body.dark-theme .gb-inline-progress-plan-item[data-status="in_progress"]{background:rgba(96,165,250,.11);}' +
+      '.gb-inline-progress-plan-item[data-status="in_progress"] .gb-plan-dot{transform-box:fill-box;transform-origin:center;animation:gbProgDotBreathe 1.9s ease-in-out infinite;}' +
+      '.gb-inline-progress-plan-item[data-status="in_progress"] .gb-plan-ring{transform-box:fill-box;transform-origin:center;animation:gbProgRingBreathe 1.9s ease-in-out infinite;}' +
+      '.gb-inline-progress-plan-item[data-status="in_progress"] .gb-inline-progress-plan-ico svg{filter:drop-shadow(0 0 4px rgba(96,165,250,.42));}' +
+      '.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-morph-out{position:absolute;inset:0;margin:auto;transform-origin:center;animation:gbProgMorphShrink .2s cubic-bezier(.4,0,.85,.35) forwards;}' +
+      '.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-morph-in{transform-origin:center;animation:gbProgMorphExpand .34s cubic-bezier(.18,.89,.32,1.18) .16s both;}' +
+      '.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-check{stroke-dasharray:14;stroke-dashoffset:14;animation:gbProgCheckDraw .26s cubic-bezier(.22,1,.36,1) .24s forwards;}' +
+      '.gb-inline-progress-tool[data-status="running"]{border-color:rgba(66,133,244,.34);background:rgba(66,133,244,.045);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool[data-status="running"],body.dark-theme .gb-inline-progress-tool[data-status="running"]{border-color:rgba(96,165,250,.36);background:rgba(96,165,250,.065);}' +
+      '.gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot{animation:gbProgPulse 1.6s ease-out infinite;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot,body.dark-theme .gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot{animation:gbProgPulseDark 1.6s ease-out infinite;}' +
+      '.gb-inline-progress-conv-viewport{position:relative;}' +
+      '.gb-inline-progress[data-ticker="true"] .gb-inline-progress-conv-viewport{max-height:216px;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;}' +
+      '.gb-inline-progress[data-ticker="true"][data-ticker-overflow="true"] .gb-inline-progress-conv-viewport{-webkit-mask-image:linear-gradient(to bottom,transparent 0%,#000 28px,#000 calc(100% - 10px),rgba(0,0,0,.72) 100%);mask-image:linear-gradient(to bottom,transparent 0%,#000 28px,#000 calc(100% - 10px),rgba(0,0,0,.72) 100%);padding-top:8px;padding-bottom:6px;}' +
+      '.gb-inline-progress-horizon{position:relative;height:1px;margin-top:2px;pointer-events:none;background:linear-gradient(90deg,transparent 0%,rgba(15,23,42,.12) 22%,rgba(15,23,42,.22) 50%,rgba(15,23,42,.12) 78%,transparent 100%);opacity:.42;transform-origin:center;transition:opacity .28s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-horizon,body.dark-theme .gb-inline-progress-horizon{background:linear-gradient(90deg,transparent 0%,rgba(255,255,255,.11) 20%,rgba(255,255,255,.24) 50%,rgba(255,255,255,.11) 80%,transparent 100%);}' +
+      '.gb-inline-progress-horizon::before{content:"";position:absolute;left:8%;right:8%;bottom:0;height:16px;pointer-events:none;background:radial-gradient(ellipse 68% 100% at 50% 100%,rgba(66,133,244,.14),transparent 74%);opacity:0;transition:opacity .28s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-horizon::before,body.dark-theme .gb-inline-progress-horizon::before{background:radial-gradient(ellipse 68% 100% at 50% 100%,rgba(96,165,250,.2),transparent 74%);}' +
+      '.gb-inline-progress[data-live="true"] .gb-inline-progress-horizon{background:linear-gradient(90deg,transparent 0%,rgba(66,133,244,.22) 22%,rgba(66,133,244,.52) 50%,rgba(66,133,244,.22) 78%,transparent 100%);opacity:.75;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-live="true"] .gb-inline-progress-horizon,body.dark-theme .gb-inline-progress[data-live="true"] .gb-inline-progress-horizon{background:linear-gradient(90deg,transparent 0%,rgba(96,165,250,.24) 20%,rgba(147,197,253,.62) 50%,rgba(96,165,250,.24) 80%,transparent 100%);}' +
+      '.gb-inline-progress[data-live="true"] .gb-inline-progress-horizon::before{opacity:.85;}' +
+      '.gb-inline-progress[data-all-done="true"][data-live="false"] .gb-inline-progress-horizon{background:linear-gradient(90deg,transparent 0%,rgba(52,168,83,.16) 22%,rgba(52,168,83,.38) 50%,rgba(52,168,83,.16) 78%,transparent 100%);opacity:.55;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress[data-all-done="true"][data-live="false"] .gb-inline-progress-horizon,body.dark-theme .gb-inline-progress[data-all-done="true"][data-live="false"] .gb-inline-progress-horizon{background:linear-gradient(90deg,transparent 0%,rgba(74,222,128,.18) 20%,rgba(74,222,128,.44) 50%,rgba(74,222,128,.18) 80%,transparent 100%);}' +
+      '.gb-inline-progress[data-all-done="true"][data-live="false"] .gb-inline-progress-horizon::before{background:radial-gradient(ellipse 68% 100% at 50% 100%,rgba(74,222,128,.12),transparent 74%);opacity:.5;}' +
+      '.gb-inline-progress-horizon[data-pulse="1"]{animation:gbProgHorizonPulse .42s cubic-bezier(.22,1,.36,1) both;}' +
+      '.gb-inline-progress[data-ticker="true"] .gb-inline-progress-item[data-history="true"]{opacity:.68;transition:opacity .2s ease;}' +
+      '.gb-inline-progress[data-ticker="true"] .gb-inline-progress-item[data-history="true"]:hover{opacity:1;}' +
+      '.gb-inline-progress-item[data-enter="1"]{animation:gbProgSlideIn .24s cubic-bezier(.22,1,.36,1) both;}' +
+      '.gb-inline-progress-note{display:flex;align-items:flex-start;gap:8px;padding:6px 10px;border-radius:10px;border:1px solid rgba(66,133,244,.22);border-left:3px solid #4285f4;background:rgba(66,133,244,.055);font-size:12.5px;line-height:1.45;transition:border-color .2s ease,background-color .2s ease;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-note,body.dark-theme .gb-inline-progress-note{border-color:rgba(96,165,250,.24);border-left-color:#60a5fa;background:rgba(96,165,250,.08);}' +
+      '.gb-inline-progress-note[data-status="delivered"]{border-color:rgba(52,168,83,.22);border-left-color:#34a853;background:rgba(52,168,83,.05);}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-note[data-status="delivered"],body.dark-theme .gb-inline-progress-note[data-status="delivered"]{border-color:rgba(74,222,128,.24);border-left-color:#4ade80;background:rgba(74,222,128,.07);}' +
+      '.gb-inline-progress-note-badge{flex:0 0 auto;padding:1px 6px;border-radius:6px;font-size:11px;font-weight:500;background:rgba(66,133,244,.14);color:#1a73e8;white-space:nowrap;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-note-badge,body.dark-theme .gb-inline-progress-note-badge{background:rgba(96,165,250,.18);color:#93c5fd;}' +
+      '.gb-inline-progress-note[data-status="delivered"] .gb-inline-progress-note-badge{background:rgba(52,168,83,.14);color:#188038;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-note[data-status="delivered"] .gb-inline-progress-note-badge,body.dark-theme .gb-inline-progress-note[data-status="delivered"] .gb-inline-progress-note-badge{background:rgba(74,222,128,.16);color:#86efac;}' +
+      '.gb-inline-progress-note-text{flex:1 1 auto;min-width:0;word-break:break-word;opacity:.92;}' +
+      '.gb-inline-progress-note-status{flex:0 0 auto;display:inline-flex;align-items:center;gap:4px;font-size:11px;opacity:.7;white-space:nowrap;}' +
+      '.gb-inline-progress-note-dot{width:6px;height:6px;border-radius:999px;background:#4285f4;flex:0 0 auto;animation:gbProgPulse 1.6s ease-out infinite;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-note-dot,body.dark-theme .gb-inline-progress-note-dot{background:#60a5fa;animation:gbProgPulseDark 1.6s ease-out infinite;}' +
+      '.gb-inline-progress-note[data-status="delivered"] .gb-inline-progress-note-dot{background:#34a853;animation:none;}' +
+      ':root[data-gb-theme="dark"] .gb-inline-progress-note[data-status="delivered"] .gb-inline-progress-note-dot,body.dark-theme .gb-inline-progress-note[data-status="delivered"] .gb-inline-progress-note-dot{background:#4ade80;}' +
+      '@media (prefers-reduced-motion:reduce){.gb-inline-progress[data-live="true"] .gb-inline-progress-ring,.gb-inline-progress-plan-item[data-status="in_progress"] .gb-plan-dot,.gb-inline-progress-plan-item[data-status="in_progress"] .gb-plan-ring,.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-morph-in,.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-check,.gb-inline-progress-tool[data-status="running"] .gb-inline-progress-tool-dot,.gb-inline-progress-note-dot,.gb-inline-progress-item[data-enter="1"],.gb-inline-progress-horizon[data-pulse="1"]{animation:none !important;}.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-morph-out{display:none !important;}.gb-inline-progress-plan-ico[data-morph-done="1"] .gb-plan-check{stroke-dashoffset:0 !important;}.gb-inline-progress[data-ticker="true"] .gb-inline-progress-conv-viewport{scroll-behavior:auto !important;}}';
     (document.head || document.documentElement).append(hijackStyle);
   }
 
@@ -5709,10 +6069,29 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   const topShadow = topHost.attachShadow({ mode: shadowMode });
   const bottomShadow = bottomHost.attachShadow({ mode: shadowMode });
 
+  if (transport.reviewOnly) topHost.setAttribute("data-review-only", "");
   const topStyle = document.createElement("style");
   topStyle.textContent = OVERLAY_CSS;
   const bottomStyle = document.createElement("style");
   bottomStyle.textContent = OVERLAY_CSS;
+  if (toolbarOnly) {
+    bottomHost.style.visibility = "hidden";
+    bottomStyle.textContent += `
+      .gb-root .gb-bar-left {overflow:hidden}
+      .gb-root .gb-brand-pill[role="button"] {cursor:pointer}
+      .gb-root .gb-island-extra .gb-bar-btn-text-cap {max-width:90px}
+      .gb-toolbar-message {overflow:hidden;text-overflow:ellipsis;color:var(--danger)}
+      .gb-toolbar-message[data-tone="ok"] {color:var(--ok)}
+      @media(max-width:440px) {
+        .gb-bar .gb-bar-btn-text-cap,.gb-bar-records-hint {display:none}
+        .gb-root .gb-bar-right {gap:0}
+      }
+      @media(max-width:320px) {
+        .gb-root .gb-bar-shell .gb-bar {padding-inline:6px;gap:2px}
+        .gb-root .gb-bar-btn {padding-inline:4px}
+      }
+    `;
+  }
 
   const topRoot = el("div", { class: "gb-root", "data-theme": state.theme });
   const bottomRoot = el("div", { class: "gb-root", "data-theme": state.theme });
@@ -5721,6 +6100,43 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   topShadow.append(topStyle, topRoot);
   bottomShadow.append(bottomStyle, bottomRoot);
+
+  if (toolbarOnly && transport.moveAnchor) {
+    // Screen coordinates remain stable as the host moves under the pointer.
+    // Capture only after crossing the threshold so a records click stays a click.
+    let drag = null;
+    let suppressClick = false;
+    bottomRoot.addEventListener("pointerdown", event => {
+      suppressClick = false;
+      if (event.button !== 0 || event.target?.closest?.("button") || !event.isPrimary) return;
+      drag = { id: event.pointerId, x: event.screenX, y: event.screenY, moving: false };
+    });
+    bottomRoot.addEventListener("pointermove", event => {
+      if (!drag || event.pointerId !== drag.id || !(event.buttons & 1)) return;
+      const dx = event.screenX - drag.x, dy = event.screenY - drag.y;
+      if (!drag.moving && Math.hypot(dx, dy) < 4) return;
+      if (!drag.moving) {
+        bottomRoot.setPointerCapture(event.pointerId);
+        drag.moving = true;
+        suppressClick = true;
+      }
+      drag.x = event.screenX;
+      drag.y = event.screenY;
+      if (dx || dy) transport.moveAnchor(dx, dy, false);
+    });
+    const finish = event => {
+      if (!drag || event.pointerId !== drag.id) return;
+      if (drag.moving) transport.moveAnchor(0, 0, true);
+      drag = null;
+    };
+    bottomRoot.addEventListener("pointerup", finish);
+    bottomRoot.addEventListener("pointercancel", finish);
+    bottomRoot.addEventListener("lostpointercapture", finish);
+    bottomRoot.addEventListener("click", event => {
+      if (suppressClick && event.detail) event.stopPropagation();
+      suppressClick = false;
+    }, true);
+  }
 
   // 阻止浮窗内输入框按键继续向宿主页冒泡（防止关闭态 Shadow DOM 触发宿主页快捷键抢焦点）
   const isolateEditableKeys = (rootNode) => {
@@ -6019,7 +6435,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         class: "gb-version-meta",
         text: statusText ? `Gemini Bridge ${verLabel} · ${statusText}` : `Gemini Bridge ${verLabel}`,
       }),
-      el("span", { class: "gb-version-actions" }, [checkBtn, repoLink]),
+      el("span", { class: "gb-version-actions" }, [
+        desktop ? el("a", {
+          class: "gb-version-link", href: DEFAULT_RELEASES_URL, target: "_blank",
+          rel: "noopener noreferrer", text: tr("overlay.verDownloadBtn"),
+        }) : checkBtn,
+        repoLink,
+      ]),
     ]);
   }
 
@@ -6032,12 +6454,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function showToast(text, tone = "info") {
     state.toast = { text, tone };
-    renderTop();
+    if (toolbarOnly) renderBottom();
+    else renderTop();
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (destroyed) return;
       state.toast = null;
-      renderTop();
+      if (toolbarOnly) renderBottom();
+      else renderTop();
     }, 3000);
   }
 
@@ -6061,7 +6485,21 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     scanWebConsent();
   }
 
+  function setReplaceNativeSteps(enabled) {
+    state.replaceNativeSteps = Boolean(enabled);
+    if (typeof transport.setReplaceNativeSteps === "function") {
+      Promise.resolve(transport.setReplaceNativeSteps(state.replaceNativeSteps)).catch(() => {});
+    } else if (transport.mode !== "extension") {
+      try {
+        localStorage.setItem("gemini_bridge_replace_native_steps_v1", state.replaceNativeSteps ? "1" : "0");
+      } catch {}
+    }
+    syncInlineProgressCard(true);
+    renderTop();
+  }
+
   function closeDrawerWithSmoothIsland() {
+    if (desktop) return;
     state.drawerTab = null;
     state.moreSettingsOpen = false;
     state.projectMenuOpen = false;
@@ -6085,6 +6523,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function openOrToggleDrawer(tab) {
+    if (toolbarOnly) return transport.openTab(tab);
+    state.confirmDesktopAuth = null;
+    if (desktop && tab === "setup") {
+      transport.openService?.();
+      return;
+    }
     if (state.drawerTab === tab) {
       closeDrawerWithSmoothIsland();
       return;
@@ -6326,6 +6770,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function isConnectorActiveNow() {
+    if (toolbarOnly) return state.connectorDraftActive;
     if (state.connectorDraftActive) return true;
     const curPath = location.pathname || "/";
     if (!isHomeUrlPath(curPath)) {
@@ -6495,7 +6940,70 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return state.noteCountDisplay;
   }
 
+  // The toolbar WebView cannot inspect Gemini's composer DOM. Only a confirmed
+  // native read can light the checkmark; ignore reads older than a user action.
+  async function readDesktopConnector() {
+    if (readingConnector || state.activatingConnector) return;
+    const version = connectorVersion;
+    readingConnector = true;
+    let active = false;
+    try {
+      const cid = state.selectedConnectionId;
+      const result = await transport.connectorState(effectiveConnectorName(), cid);
+      if (cid !== state.selectedConnectionId) return;
+      const path = result?.chatPath;
+      // Issuance alone is not activation. Also require confirmation in the current chat.
+      const registered = result?.sent && path && cid && !isHomeUrlPath(path) &&
+        !state.deactivatedChatPaths.has(`/${cid}${path}`);
+      active = Boolean(result?.available && (result.active || registered));
+    } catch {
+      // The foreground app may have changed between the poll and the UIA read.
+    } finally {
+      readingConnector = false;
+    }
+    if (destroyed || connectorVersion !== version || active === state.connectorDraftActive) return;
+    state.connectorDraftActive = active;
+    if (active) triggerActivateMorph();
+    renderBottom();
+  }
+
+  async function updateDesktopConnector(name, active) {
+    if (state.activatingConnector) return { status: "busy" };
+    const version = ++connectorVersion;
+    state.activatingConnector = true;
+    state.toast = null;
+    renderBottom();
+    try {
+      const cid = state.selectedConnectionId;
+      const result = await transport.setConnector(name, active, cid);
+      if (destroyed || version !== connectorVersion || cid !== state.selectedConnectionId) return;
+      if (!result?.available || result.active !== active) {
+        throw new Error(result?.message || tr(result?.available ? "overlay.toastActivateFailed" : "overlay.toastNoEditor"));
+      }
+      if (result.chatPath && !isHomeUrlPath(result.chatPath)) {
+        const key = `/${state.selectedConnectionId}${result.chatPath}`;
+        if (active) state.deactivatedChatPaths.delete(key);
+        else state.deactivatedChatPaths.add(key);
+        persistPathSet(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
+      }
+      state.connectorDraftActive = active;
+      if (active) triggerActivateMorph();
+      if (result.ticketError) showToast(result.ticketError, "error");
+      else if (result.ticketFilled) showToast(tr("overlay.toastTokenFilled"), "ok");
+      return { status: active ? "activated" : "deactivated" };
+    } catch (err) {
+      if (!destroyed && version === connectorVersion) {
+        showToast(err?.message || tr("overlay.toastActivateFailed"), "error");
+      }
+      return { status: "failed" };
+    } finally {
+      state.activatingConnector = false;
+      if (!destroyed) renderBottom();
+    }
+  }
+
   function syncConnectorActiveState(triggerRender = true) {
+    if (desktop) return state.connectorDraftActive;
     const prev = isConnectorActiveNow();
     const editor = findComposerEditor(document, cachedFound?.pill || null);
     const inDraft = Boolean(editor && hasConnectorMentionInEditor(editor, effectiveConnectorName()));
@@ -6514,6 +7022,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function triggerDeactivateConnector() {
+    if (toolbarOnly) return updateDesktopConnector(effectiveConnectorName(), false);
     const targetName = effectiveConnectorName();
     const curPath = location.pathname || "/";
     const res = deactivateGeminiConnector({
@@ -6538,6 +7047,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   async function triggerActivateConnector(overrideName = "") {
     if (state.activatingConnector) return { status: "busy" };
     const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
+    if (toolbarOnly) return updateDesktopConnector(targetName, true);
     state.activatingConnector = true;
     const activationPath = location.pathname;
     const activationCid = state.selectedConnectionId;
@@ -7071,11 +7581,58 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function persistDockState(rect, isHome, force = false) {
-    if (!rect || cachedFound?.explicit) return;
+    if (desktop || !rect || cachedFound?.explicit) return;
     const sig = `${Math.round(rect.left)}:${Math.round(rect.top)}:${Math.round(rect.width)}:${isHome ? 1 : 0}`;
     if (!force && sig === lastSavedHandoffSig) return;
     lastSavedHandoffSig = sig;
     saveDockHandoff(rect, isHome);
+  }
+
+  let horizontal = null;
+  function stopHorizontal() {
+    if (!horizontal) return;
+    cancelAnimationFrame(horizontal.id);
+    bottomHost.style.translate = "";
+    bottomRoot.querySelector(".gb-bar-shell")?.removeAttribute("data-liquid");
+    horizontal = null;
+  }
+
+  function moveHorizontal(from, to) {
+    if (horizontal) {
+      horizontal.goal = to;
+      bottomHost.style.translate = `${horizontal.x - to}px 0`;
+      return;
+    }
+    const m = horizontal = { x: from, goal: to, elapsed: 0, last: null, stretch: 0, speed: 0, dir: 1 };
+    bottomHost.style.translate = `${from - to}px 0`;
+    function step(ts) {
+      if (horizontal !== m) return;
+      const dt = m.last === null ? 0 : Math.min(.05, Math.max(0, (ts - m.last) / 1000));
+      m.last = ts;
+      m.elapsed += dt;
+      const x = slideFrame(from, m.goal, m.elapsed);
+      const dx = x - m.x;
+      if (dx) m.dir = Math.sign(dx);
+      m.x = x;
+      let amount;
+      [m.stretch, m.speed, amount] = liquidFrame(m.stretch, m.speed, dx, dt);
+      bottomHost.style.translate = `${x - m.goal}px 0`;
+      const shell = bottomRoot.querySelector(".gb-bar-shell");
+      if (shell && amount && shell.getAttribute("data-glow") !== "on") {
+        const extra = 38 * amount;
+        const width = Math.max(90, shell.offsetWidth || lastStableRect.width) + extra;
+        const height = shell.offsetHeight || 34;
+        const shape = capsuleOutline(width, height, amount, m.dir);
+        shell.style.setProperty("--gb-bleed", `${-extra / 2}px`);
+        shell.style.setProperty("--gb-drift", `${m.dir * Math.max(0, extra) * .22}px`);
+        shell.style.setProperty("--gb-outline", "polygon(" +
+          shape.map(([a,b]) => `${a.toFixed(2)}px ${b.toFixed(2)}px`).join(",") + ")");
+        shell.setAttribute("data-liquid", "true");
+      } else shell?.removeAttribute("data-liquid");
+      if (m.elapsed >= .29 && !m.speed && !m.stretch) stopHorizontal();
+      else m.id = requestAnimationFrame(step);
+    }
+    m.id = requestAnimationFrame(step);
   }
 
   function applyBottomRestStyle({
@@ -7093,7 +7650,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       bottomBaseStyled = true;
     }
     const shrinking = Boolean(lastStableRect && width < lastStableRect.width - 4);
-    const nextTransition = withTransition
+    const oldCenter = lastStableRect && lastStableRect.left + lastStableRect.width / 2;
+    const center = left + width / 2;
+    if (lastStableRect && !shuttleState.active && !prefersReducedMotion() && toolbarLayout?.motion !== false &&
+        Math.abs(lastStableRect.top - top) <= 1 && (horizontal || Math.abs(oldCenter - center) > 2)) {
+      moveHorizontal(oldCenter, center);
+    } else stopHorizontal();
+    const nextTransition = withTransition && !horizontal && !prefersReducedMotion()
       ? shrinking
         ? "transform 320ms cubic-bezier(0.22,1,0.36,1), width 320ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease"
         : "transform 360ms cubic-bezier(0.32,1.24,0.62,1), width 360ms cubic-bezier(0.32,1.24,0.62,1), opacity 180ms ease"
@@ -7144,6 +7707,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function cancelShuttle() {
+    stopHorizontal();
     if (shuttleState.rafId) {
       cancelAnimationFrame(shuttleState.rafId);
       shuttleState.rafId = 0;
@@ -7160,6 +7724,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function resolveLiveTarget(targetIsHome) {
+    if (toolbarOnly && toolbarLayout) {
+      const { cx, top, width, left, right, above } = toolbarLayout;
+      const w = targetIsHome
+        ? measureIslandWidth(width, !state.islandExpanded && !hasUrgentIslandActivityNow())
+        : width;
+      return { cx: Math.max(left + w/2, Math.min(cx, right - w/2)), top,
+        width: w, pillSettled: true, aboveComposer: above };
+    }
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     let found = cachedFound;
@@ -7223,6 +7795,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function startIslandShuttle(targetIsHome) {
+    stopHorizontal();
     const fromRect = shuttleState.active
       ? { left: shuttleState.cx - shuttleState.w / 2, top: shuttleState.y, width: shuttleState.w }
       : lastStableRect || snapshotBottomRect();
@@ -7277,11 +7850,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     bottomHost.style.transform = `translate3d(${startLeft}px,${startTop}px,0)`;
 
     // 去程保持畅快的展开过冲弹性；返程使用略高阻尼平滑收束，避免宽度收窄撞死限幅截平
-    const kPos = targetIsHome ? 225 : 240;
-    const cPos = targetIsHome ? 21.0 : 20.0;
-    const kW = targetIsHome ? 210 : 220;
-    const cW = targetIsHome ? 24.5 : 16.5;
-
     const step = (ts) => {
       shuttleState.rafId = 0;
       if (!shuttleState.active) return;
@@ -7328,20 +7896,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         ? Math.max(118, Math.min(fromRect.width, target.width) - 10)
         : Math.max(124, Math.min(fromRect.width, target.width) - 4);
 
-      // 2 子步半隐式欧拉弹簧积分
-      const h = dt / 2;
-      for (let s = 0; s < 2; s++) {
-        shuttleState.vy += (kPos * (target.top - shuttleState.y) - cPos * shuttleState.vy) * h;
-        shuttleState.y += shuttleState.vy * h;
+      const home = shuttleState.targetIsHome;
+      [shuttleState.y, shuttleState.vy] = flightAxis(shuttleState.y, shuttleState.vy, target.top, dt, home);
+      [shuttleState.cx, shuttleState.vcx] = flightAxis(shuttleState.cx, shuttleState.vcx, target.cx, dt, home);
+      [shuttleState.w, shuttleState.vwVel] = flightAxis(shuttleState.w, shuttleState.vwVel, target.width, dt, home, true);
 
-        shuttleState.vcx += (kPos * (target.cx - shuttleState.cx) - cPos * shuttleState.vcx) * h;
-        shuttleState.cx += shuttleState.vcx * h;
-
-        shuttleState.vwVel += (kW * (target.width - shuttleState.w) - cW * shuttleState.vwVel) * h;
-        shuttleState.w += shuttleState.vwVel * h;
-      }
-
-      // 停在输入框上方时不向下过冲，避免压住输入框或「回到底部」按钮。
       if (shuttleState.dirY > 0) {
         const capY = target.aboveComposer ? target.top : Math.min(vh - 34, target.top + 11);
         if (shuttleState.y > capY) {
@@ -7363,12 +7922,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const renderY = Math.max(4, Math.min(vh - 34, shuttleState.y));
 
       // 苹果灵动岛果冻形变：高速飞行纵向拉伸 + 撞停过冲横向轻压 + 回正
-      const speedRatio = Math.min(1, Math.abs(shuttleState.vy) / 3000);
-      const signedOver = shuttleState.passedTarget
-        ? Math.max(-1, Math.min(1, ((shuttleState.y - target.top) * shuttleState.dirY) / 10))
-        : 0;
-      const sx = 1 - 0.052 * speedRatio + 0.058 * signedOver;
-      const sy = 1 + 0.095 * speedRatio - 0.095 * signedOver;
+      const [sx, sy] = flightScale(shuttleState.vy, shuttleState.passedTarget
+        ? (shuttleState.y - target.top) * shuttleState.dirY : 0);
 
       bottomHost.style.width = `${renderW.toFixed(1)}px`;
       bottomHost.style.transform = `translate3d(${renderX.toFixed(1)}px,${renderY.toFixed(1)}px,0) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
@@ -7403,7 +7958,94 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     shuttleState.rafId = requestAnimationFrame(step);
   }
 
+  // Only the current capsule accepts pointer input. The native host gets
+  // geometry, never animation frames or a copy of the rendered pixels.
+  function trackToolbarBounds() {
+    if (!transport.reportBounds || boundsFrame || !toolbarLayout) return;
+    let last = -Infinity;
+    const sample = ts => {
+      boundsFrame = 0;
+      if (destroyed || !toolbarLayout || toolbarFlight) return;
+      const moving = shuttleState.active || horizontal || bottomHost.getAnimations?.().length;
+      if (!moving || ts - last >= 32) {
+        last = ts;
+        const rect = bottomRoot.querySelector(".gb-bar")?.getBoundingClientRect();
+        const dot = bottomRoot.querySelector(".gb-dot")?.getBoundingClientRect();
+        if (rect && rect.width > 0) {
+          const values = [rect.left, rect.top, rect.width, rect.height,
+            dot?.width ? dot.left + dot.width / 2 : rect.left + rect.width / 2].map(Math.round);
+          const key = [toolbarLayout.id, ...values].join(",");
+          if (lastBounds !== key) {
+            lastBounds = key;
+            transport.reportBounds(toolbarLayout.id, ...values);
+          }
+        }
+      }
+      if (moving) boundsFrame = requestAnimationFrame(sample);
+    };
+    boundsFrame = requestAnimationFrame(sample);
+  }
+
+  function setToolbarLayout(layout) {
+    if (!toolbarOnly || destroyed) return;
+    toolbarFlight?.cancel();
+    toolbarFlight = null;
+    if (layout?.depart) {
+      cancelShuttle();
+      const r = bottomHost.getBoundingClientRect();
+      const left = r.left + layout.offsetX, top = r.top + layout.offsetY;
+      const dx = layout.x - left - r.width / 2;
+      const dy = layout.y - top - r.height / 2;
+      toolbarFlight = bottomHost.animate([0, .25, .5, .75, 1].map(t => {
+        const p = t*t*(3-2*t), bend = .34*p*(1-p);
+        return { transform: `translate3d(${left + dx*(p+bend)}px,${top + dy*(p-bend)}px,0) scale(${1-p-bend},${1-p+bend})` };
+      }), { duration: 400, fill: "forwards" });
+      return;
+    }
+    const previous = toolbarLayout;
+    toolbarLayout = layout;
+    if (!layout || layout.reset) {
+      cancelShuttle();
+      lastStableRect = null;
+      lastBounds = "";
+      state.islandExpanded = islandHovered = false;
+      clearTimeout(islandHoverTimer);
+      if (!layout) {
+        bottomHost.style.visibility = "hidden";
+        return;
+      }
+    }
+    lastIsHomeMode = layout.home;
+    if (lastStableRect && previous?.home !== layout.home && layout.motion && !prefersReducedMotion()) {
+      startIslandShuttle(layout.home);
+    } else if (!shuttleState.active) {
+      if (!lastStableRect || previous?.home !== layout.home) renderBottom(true);
+      syncAnchors(false);
+    }
+    trackToolbarBounds();
+  }
+
   function syncAnchors(forceRescan = false) {
+    if (desktop) {
+      // Keep the two native WebViews mutually exclusive.
+      if (toolbarOnly) {
+        if (!bottomHost.parentElement) document.body.append(bottomHost);
+        if (!toolbarLayout || shuttleState.active || toolbarFlight) return;
+        const target = resolveLiveTarget(toolbarLayout.home);
+        const left = Math.round(target.cx - target.width / 2);
+        const { top, width } = target;
+        applyBottomRestStyle({ left, top, width, zIndex: SHUTTLE_Z,
+          withTransition: Boolean(lastStableRect && toolbarLayout.motion && toolbarLayout.home && lastStableRect.top === top) });
+        bottomHost.style.visibility = "visible";
+        lastStableRect = { left, top, width };
+        trackToolbarBounds();
+        return;
+      }
+      if (!topHost.parentElement) document.body.append(topHost);
+      // The native host sizes its viewport from this element. Avoid a resize feedback loop.
+      topRoot.style.setProperty("--gb-top-max-h", "584px");
+      return;
+    }
     const now = performance.now();
     const curPath = location.pathname || "/";
     const pathChanged = curPath !== lastPathname;
@@ -7760,7 +8402,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.policyDirty = false;
       return;
     }
-    const curPath = location.pathname || "/";
+    const curPath = currentChatPath();
     const curSess = currentChatSession(dash);
     const sessionKey = `${state.selectedConnectionId}\0${curPath}`;
     const serverSessionProject =
@@ -7830,7 +8472,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function activeApprovals() {
-    return state.approvals.filter((a) => a.status === "pending" || a.status === "running");
+    return state.approvals.filter((a) => a.status === "pending" || (!transport.reviewOnly && a.status === "running"));
   }
 
   async function submitDecision(item, decision) {
@@ -7840,8 +8482,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     renderTop();
     try {
       const updated = await transport.decideApproval(item.id, decision);
+      if (destroyed) return;
+      if (!transport.reviewOnly) state.lastDecisionId = item.id;
       const idx = state.approvals.findIndex((x) => x.id === item.id);
-      if (idx >= 0 && updated) state.approvals[idx] = updated;
+      // Keep the selected request until the authoritative queue refresh completes.
+      if (!transport.reviewOnly && idx >= 0 && updated) state.approvals[idx] = updated;
 
       await refreshAll(decision === "allow_all" || decision === "allow_similar", true);
       ensureRunningPoll();
@@ -7878,32 +8523,33 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
-  async function submitEnqueueNote() {
-    const text = (state.noteDraft ?? "").trim();
-    if (!text || state.noteSubmitting || typeof transport.enqueueNote !== "function") return;
+  async function submitEnqueueNote(overrideText = null) {
+    const isQuick = typeof overrideText === "string";
+    const text = (isQuick ? overrideText : state.noteDraft ?? "").trim();
+    if (!text || state.noteSubmitting || typeof transport.enqueueNote !== "function") return false;
     state.noteSubmitting = true;
     renderTop();
     try {
-      const curPath = location.pathname || "/";
+      const curPath = currentChatPath();
       const curSess = currentChatSession(state.dashboard);
       const useSessionScope = Boolean(!isHomeUrlPath(curPath) && curSess && state.noteScope !== "global");
       const targetCid = useSessionScope
         ? curSess.cid || state.selectedConnectionId || state.dashboard?.connections?.[0]?.id || "*"
         : state.noteCid || "*";
       const opts = useSessionScope ? { sessionPath: curPath, scope: "session" } : { scope: "global" };
-      await transport.enqueueNote(text, state.noteMode, targetCid, opts);
-      state.noteDraft = "";
+      await transport.enqueueNote(text, "note", targetCid, opts);
+      if (!isQuick) state.noteDraft = "";
       showToast(
-        state.noteMode === "steer"
-          ? tr("overlay.toastSteerSent")
-          : useSessionScope
-            ? tr("overlay.toastNoteSessionQueued")
-            : tr("overlay.toastNoteGlobalQueued"),
+        useSessionScope
+          ? tr("overlay.toastNoteSessionQueued")
+          : tr("overlay.toastNoteGlobalQueued"),
         "ok"
       );
       await refreshAll(false, true);
+      return true;
     } catch (error) {
       showToast(error?.message || tr("overlay.errSendNoteFailed"), "error");
+      return false;
     } finally {
       state.noteSubmitting = false;
       renderAll();
@@ -7926,21 +8572,25 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  function currentChatPath(dash = state.dashboard) {
+    return desktop ? dash?.desktopChatPath || "/" : location.pathname || "/";
+  }
+
   function currentChatSession(dash = state.dashboard) {
     const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
-    const curPath = location.pathname || "/";
+    const curPath = currentChatPath();
     if (!cid || isHomeUrlPath(curPath)) return null;
     const list = Array.isArray(dash?.chatSessions) ? dash.chatSessions : [];
     const session = list.find((s) => s.cid === cid && s.path === curPath);
     // 不同连接的私人助理都使用同一个路由，不能只凭路径套用另一连接的项目或模式。
-    if (session || isAgentUrlPath(curPath)) return session || null;
+    if (desktop || session || isAgentUrlPath(curPath)) return session || null;
     return list.find((s) => s.path === curPath) || null;
   }
 
   async function submitSessionMode(mode) {
     const dash = state.dashboard;
     const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
-    const curPath = location.pathname || "/";
+    const curPath = currentChatPath();
     if (!cid || isHomeUrlPath(curPath) || state.sessionModeSaving || typeof transport.setSessionMode !== "function") {
       return;
     }
@@ -7963,7 +8613,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function canBindSessionProject() {
-    return Boolean(state.selectedConnectionId && state.dashboard?.capabilities?.sessionProjects &&
+    return Boolean((!desktop || currentChatSession()) && state.selectedConnectionId && state.dashboard?.capabilities?.sessionProjects &&
       typeof transport.setSessionProject === "function");
   }
 
@@ -7980,7 +8630,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (state.sessionProjectSaving) return;
     const dash = state.dashboard;
     const cid = state.selectedConnectionId;
-    const curPath = location.pathname || "/";
+    const curPath = currentChatPath();
     const targetProject = projectId || null;
     const fallbackDefaultId = () =>
       (dash?.projects?.find((p) => p.isDefault) ?? dash?.projects?.[0])?.id || "";
@@ -8014,7 +8664,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     try {
       const updated = await transport.setSessionProject(sessCid, draftPath || curPath, targetProject);
       rememberSessionProject(updated);
-      if (!destroyed && (location.pathname || "/") === curPath && state.selectedConnectionId === cid) {
+      if (!destroyed && currentChatPath() === curPath && state.selectedConnectionId === cid) {
         if (draftPath) {
           state.pendingSessionProject = targetProject
             ? { cid, path: curPath, project: targetProject }
@@ -8144,6 +8794,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function renderApprovalCard() {
     const queue = activeApprovals();
+    if (desktop && state.noticeApprovalId) {
+      const index = queue.findIndex(item => item.id === state.noticeApprovalId);
+      if (index >= 0) {
+        state.approvalIndex = index;
+        state.noticeApprovalId = null;
+      }
+    }
     if (queue.length === 0 || state.cardMinimized) {
       state.lastAnimatedApprovalId = null;
       return null;
@@ -8224,6 +8881,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       svgIcon("minus", 14),
     ]);
     collapseBtn.addEventListener("click", () => {
+      if (transport.reviewOnly) return transport.closeDrawer();
       state.cardMinimized = true;
       renderAll();
     });
@@ -8245,6 +8903,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       ])
     );
 
+    if (item.source) inner.append(el("div", {
+      class: "gb-source", text: tr("connection.source", { name: item.source }), title: item.source,
+    }));
     const cmdBox = el("div", { class: "gb-cmd-box" });
     if (typeof item.command === "string" && item.command.trim()) {
       cmdBox.append(
@@ -8725,6 +9386,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function renderSetupGuideContent() {
+    if (desktop) {
+      return el("div", { class: "gb-empty", text: state.transportError || tr("overlay.barOffline") });
+    }
     if (isExtensionContextInvalidated(state.transportError)) {
       const reloadBtn = el(
         "button",
@@ -8895,6 +9559,51 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       ])
     );
     return wrap;
+  }
+
+  function desktopLinkSettings(dash) {
+    const enabled = dash?.capabilities?.desktopSecretUrl;
+    const box = el("div", { class: "gb-box", "data-section": "desktop-link" }, [
+      el("h4", { class: "gb-box-title", text: tr("desktop.compatAuth") }),
+      el("div", { class: "gb-setup-intro", text: tr("desktop.clientOnly") }),
+    ]);
+    if (typeof enabled !== "boolean" || !transport.setDesktopSecretUrl) {
+      box.append(el("div", { class: "gb-setup-intro", text: tr("desktop.clientHint") }),
+        el("code", { class: "gb-setup-cmd", text: "gemini-bridge tunnel --auth secret-url" }));
+      return box;
+    }
+    const button = el("button", {
+      type: "button", class: "gb-btn-ghost", "data-action": "desktop-auth",
+      text: tr(enabled ? "desktop.useOAuth" : "desktop.useSecret"),
+    });
+    button.addEventListener("click", async (event) => {
+      if (!event.isTrusted || button.disabled) return;
+      if (state.confirmDesktopAuth !== !enabled) {
+        state.confirmDesktopAuth = !enabled;
+        renderTop();
+        return;
+      }
+      state.confirmDesktopAuth = null;
+      button.disabled = true;
+      try {
+        const result = await transport.setDesktopSecretUrl(!enabled);
+        dash.capabilities.desktopSecretUrl = result.enabled;
+        showToast(tr("desktop.nextStart"), "ok");
+        await refreshAll(false, true);
+      } catch (error) {
+        showToast(error.message, "error");
+      }
+      renderTop();
+    });
+    if (state.confirmDesktopAuth === !enabled) {
+      box.append(el("div", { class: "gb-setup-intro", text: tr("desktop.authWarning") }));
+      button.textContent = tr("overlay.save");
+      const cancel = el("button", { type: "button", class: "gb-btn-ghost", text: tr("approval.cancel") });
+      cancel.addEventListener("click", () => { state.confirmDesktopAuth = null; renderTop(); });
+      box.append(cancel);
+    }
+    box.append(button);
+    return box;
   }
 
   function renderDrawer() {
@@ -9167,6 +9876,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       svgIcon("close", 14),
     ]);
     closeBtn.addEventListener("click", () => {
+      if (desktop) return transport.closeDrawer();
       closeDrawerWithSmoothIsland();
     });
     headActions.push(closeBtn);
@@ -9235,7 +9945,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         const summary = describePolicySummary(effectivePolicy, project, installedPlugins);
         const simpleMode = summary.mode;
 
-        if (dash?.capabilities?.sessionModes && typeof transport.setSessionMode === "function") {
+        if ((!desktop || currentChatSession(dash)) && dash?.capabilities?.sessionModes && typeof transport.setSessionMode === "function") {
           const curSess = currentChatSession(dash);
           const curMode = curSess?.mode || "inherit";
           const canSwitch = Boolean(curSess) && !state.sessionModeSaving;
@@ -9380,7 +10090,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           }
         });
 
-        body.append(
+        if (!desktop) body.append(
           el("div", { class: "gb-switch-row", "data-on": String(state.skipWebConsent) }, [
             el("div", { class: "gb-switch-left" }, [
               el("span", { class: "gb-icon-badge", "data-tone": state.skipWebConsent ? "cobalt" : "neutral" }, [
@@ -9425,6 +10135,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         );
         moreBtn.addEventListener("click", () => {
           state.moreSettingsOpen = !state.moreSettingsOpen;
+          state.confirmDesktopAuth = null;
           state.driveRootsConfirm = false;
           renderTop();
         });
@@ -9448,6 +10159,33 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
               renderAll();
             });
             adv.append(el("div", {}, [el("span", { class: "gb-select-wrap" }, [connSel])]));
+          }
+
+          if (curSessForHeader?.number && transport.setSessionName) {
+            const { number, name } = curSessForHeader;
+            const title = tr("session.label", { number });
+            const form = connectionNameForm({ id: number, label: name || title }, tr,
+              transport.setSessionName, () => {
+                state.nameDrafts.delete(number);
+                return refreshAll(false);
+              });
+            const input = form.querySelector("input");
+            input.setAttribute("data-field", "session-name");
+            input.value = state.nameDrafts.get(number) ?? "";
+            input.addEventListener("input", () => state.nameDrafts.set(number, input.value));
+            adv.append(el("div", { text: title }), form);
+          }
+          const current = dash.connections.find(c => c.id === state.selectedConnectionId);
+          if (current && transport.setConnectionName) {
+            const form = connectionNameForm(current, tr, transport.setConnectionName, () => {
+              state.nameDrafts.delete(current.id);
+              return refreshAll(false);
+            });
+            const input = form.querySelector("input");
+            input.setAttribute("data-field", "connection-name");
+            input.value = state.nameDrafts.get(current.id) ?? "";
+            input.addEventListener("input", () => state.nameDrafts.set(current.id, input.value));
+            adv.append(el("div", { text: tr("connection.label") }), form);
           }
 
           const setField = (k, v) => {
@@ -9723,6 +10461,30 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             adv.append(notifyBox);
           }
 
+          if (!desktop) {
+            const replaceNativeToggle = el("button", {
+              type: "button",
+              class: "gb-toggle-pill",
+              role: "switch",
+              "data-action": "toggle-replace-native-steps",
+              "aria-checked": String(state.replaceNativeSteps),
+              "aria-label": tr("overlay.replaceNativeStepsTitle"),
+            });
+            replaceNativeToggle.addEventListener("click", () => {
+              setReplaceNativeSteps(!state.replaceNativeSteps);
+            });
+            const replaceNativeBox = el("div", { class: "gb-box", "data-section": "replace-native-steps" }, [
+              el("div", { class: "gb-switch-row", "data-on": String(state.replaceNativeSteps) }, [
+                el("div", { class: "gb-switch-info" }, [
+                  el("div", { class: "gb-switch-title", text: tr("overlay.replaceNativeStepsTitle") }),
+                  el("div", { class: "gb-switch-detail", text: tr("overlay.replaceNativeStepsHint") }),
+                ]),
+                replaceNativeToggle,
+              ]),
+            ]);
+            adv.append(replaceNativeBox);
+          }
+
           if (!project.driveRootDisabled && typeof transport.setDriveRoots === "function" &&
               typeof dash.driveRootsAllowed === "boolean") {
             adv.append(renderDriveRootsControl(state, applyDriveRoots, renderTop, true));
@@ -9731,41 +10493,18 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           body.append(adv);
         }
       }
+      if (!transport.managed && (state.moreSettingsOpen || !dash.projects?.length || !svcReady)) {
+        body.append(desktopLinkSettings(dash));
+      }
       body.append(renderVersionFooterNode());
     } else if (isNotes) {
       const notes = Array.isArray(dash.ownerNotes) ? dash.ownerNotes : [];
       const connections = Array.isArray(dash.connections) ? dash.connections : [];
-      const mode = state.noteMode === "steer" ? "steer" : "note";
       const submitting = state.noteSubmitting;
 
       const wrap = el("div", { class: "gb-notes-wrap" });
 
-      const modeNoteBtn = el("button", {
-        type: "button",
-        class: "gb-notes-seg-btn",
-        "data-mode": "note",
-        "aria-pressed": String(mode === "note"),
-        disabled: submitting,
-        text: tr("overlay.noteModeNote"),
-      });
-      const modeSteerBtn = el("button", {
-        type: "button",
-        class: "gb-notes-seg-btn",
-        "data-mode": "steer",
-        "aria-pressed": String(mode === "steer"),
-        disabled: submitting,
-        text: tr("overlay.noteModeSteer"),
-      });
-      modeNoteBtn.addEventListener("click", () => {
-        state.noteMode = "note";
-        renderTop();
-      });
-      modeSteerBtn.addEventListener("click", () => {
-        state.noteMode = "steer";
-        renderTop();
-      });
-
-      const curPath = location.pathname || "/";
+      const curPath = currentChatPath();
       const curSess = currentChatSession(dash);
       const canScopeSession = Boolean(!isHomeUrlPath(curPath) && curSess);
       const effectiveScope = canScopeSession && state.noteScope !== "global" ? "session" : "global";
@@ -9807,19 +10546,19 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         return true;
       });
       const queuedCount = visibleNotes.filter((n) => n.status === "queued").length;
+      if (scopeSeg || queuedCount > 0) {
+        wrap.append(
+          el("div", { class: "gb-notes-bar" }, [
+            scopeSeg,
+            queuedCount > 0 ? el("span", { class: "gb-chip", "data-tone": "cobalt", text: tr("overlay.noteQueuedCount", { count: queuedCount }) }) : null,
+          ])
+        );
+      }
       wrap.append(
-        el("div", { class: "gb-notes-bar" }, [
-          el("div", { class: "gb-notes-seg", role: "group", "aria-label": tr("overlay.noteTypeAria") }, [modeNoteBtn, modeSteerBtn]),
-          scopeSeg,
-          queuedCount > 0 ? el("span", { class: "gb-chip", "data-tone": "cobalt", text: tr("overlay.noteQueuedCount", { count: queuedCount }) }) : null,
-        ]),
         el("p", {
           class: "gb-notes-hint",
-          "data-mode": mode,
-          text:
-            mode === "steer"
-              ? tr("overlay.noteSteerHint")
-              : tr("overlay.noteNormalHint"),
+          "data-mode": "note",
+          text: tr("overlay.noteNormalHint"),
         })
       );
 
@@ -9842,20 +10581,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
       const sendBtn = el("button", {
         type: "button",
-        class: mode === "steer" ? "gb-btn-danger" : "gb-btn-primary",
+        class: "gb-btn-primary",
         "data-action": "gb-note-send",
         disabled: submitting || !state.noteDraft.trim(),
-        text: submitting ? tr("overlay.noteSending") : mode === "steer" ? tr("overlay.noteSendSteer") : tr("overlay.noteSendNote"),
+        text: submitting ? tr("overlay.noteSending") : tr("overlay.noteSendNote"),
       });
       const textarea = el("textarea", {
         class: "gb-notes-textarea",
         rows: "2",
         "data-gb-note-input": "1",
         disabled: submitting,
-        placeholder:
-          mode === "steer"
-            ? tr("overlay.noteSteerPlaceholder")
-            : tr("overlay.noteNormalPlaceholder"),
+        placeholder: tr("overlay.noteNormalPlaceholder"),
         "aria-label": tr("overlay.noteInputAria"),
       });
       textarea.value = state.noteDraft;
@@ -10394,6 +11130,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function renderTop() {
+    if (toolbarOnly) return;
+    // Preserve the last painted request for the reverse animation.
+    if (state.reviewClosing) return;
     const activeEl = topRoot.getRootNode?.()?.activeElement;
     const keepNoteFocus = activeEl?.getAttribute?.("data-gb-note-input") === "1";
     const activeDataField = !keepNoteFocus ? activeEl?.getAttribute?.("data-field") : "";
@@ -10411,16 +11150,24 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     const pickerNode = renderConnectorPickerCard();
     if (pickerNode) stack.append(pickerNode);
-    const drawerNode = renderDrawer();
-    if (drawerNode) stack.append(drawerNode);
+    const drawerNode = transport.reviewOnly ? null : renderDrawer();
+    if (drawerNode && !desktop) stack.append(drawerNode);
     const approvalNode = renderApprovalCard();
     let webNode = null;
     if (approvalNode) {
       stack.append(approvalNode);
+    } else if (transport.reviewOnly) {
+      const close = el("button", { type: "button", class: "gb-mini-btn", "aria-label": tr("overlay.close") }, [svgIcon("close", 14)]);
+      close.addEventListener("click", transport.closeDrawer);
+      stack.append(el("div", { class: "gb-drawer gb-drawer-head" }, [
+        el("span", { text: state.transportError || tr(state.dashboard?.service?.state === "offline" ? "overlay.errNotConnected" : "overlay.loading") }),
+        close,
+      ]));
     } else {
       webNode = renderWebConsentCard();
       if (webNode) stack.append(webNode);
     }
+    if (drawerNode && desktop) stack.append(drawerNode);
 
     // 用户正在插话输入框打字或使用输入法组词时，若无审批/提示/弹窗抢占，原地仅刷新插话列表而不销毁 textarea
     if (
@@ -10478,7 +11225,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   const RECENT_CALL_FADE_MS = 1200;
 
   function isCurrentSessionItem(item) {
-    return !item?.sessionPath || item.sessionPath === (location.pathname || "/");
+    return desktop || !item?.sessionPath || item.sessionPath === (location.pathname || "/");
   }
 
   function getLegacyRunningApproval() {
@@ -10516,6 +11263,24 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }, Math.max(0, until - now) + 60);
   }
 
+  function isResponseVisuallySettled(reply) {
+    if (!reply) return false;
+    const busy = reply.getAttribute?.("aria-busy");
+    const turnStatus = reply.getAttribute?.("data-turn-status");
+    if (busy === "true" || turnStatus === "streaming") return false;
+    if (busy === "false" || turnStatus === "settled") return true;
+    const actions = reply.querySelector?.("message-actions");
+    if (actions && actions.querySelector?.("button")) return true;
+    return false;
+  }
+
+  function composerHasDraftText(doc) {
+    const editor = findComposerEditor(doc);
+    if (!editor) return false;
+    const raw = typeof editor.value === "string" ? editor.value : editor.textContent || "";
+    return raw.replace(/\u200b/g, "").trim().length > 0;
+  }
+
   function isGeminiGenerating(doc) {
     for (const sel of [
       'button[aria-label*="Stop" i]',
@@ -10538,10 +11303,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (transport.mode !== "extension") return false;
     const generating = isGeminiGenerating(document);
     let calling = false;
-    if (generating) {
-      const responses = document.querySelectorAll('model-response, [data-test-id="model-response"]');
-      const lastResp = responses[responses.length - 1];
-      if (lastResp) {
+    const responses = document.querySelectorAll('model-response, [data-test-id="model-response"]');
+    const lastResp = responses[responses.length - 1];
+    if (lastResp && (generating || !isResponseVisuallySettled(lastResp))) {
+      {
         const keywords = ["gemini bridge"];
         for (const conn of state.dashboard?.connections ?? []) {
           const lbl = (conn?.label || "").trim().toLowerCase();
@@ -10575,6 +11340,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.domMcpCalling = calling;
       renderBottom();
     }
+    syncInlineProgressCard();
     updateBackgroundCompletionTracker(generating);
     return generating || calling;
   }
@@ -10840,6 +11606,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function renderBottom(skipSync = false) {
+    if ((desktop && !toolbarOnly) || transport.reviewOnly) return;
     const dash = state.dashboard;
     const contextInvalidated = isExtensionContextInvalidated(state.transportError);
     const svcState = state.transportError
@@ -10858,8 +11625,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         (active.length > 0 && !state.cardMinimized) ||
         (state.detectedConsentCards.length > 0 && !state.webCardMinimized)
     );
+    const needsPair =
+      svcState === "ready" &&
+      dash?.enforcement === "active" &&
+      (dash?.connections?.length ?? 0) === 0;
     const dotState = contextInvalidated
       ? "reload"
+      : needsPair ? "waiting"
       : svcState === "ready" && mcpSignal.active
         ? mcpSignal.risk === "high"
           ? "calling-high"
@@ -10868,7 +11640,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             : "calling"
         : svcState;
 
-    const islandMode = !cachedFound?.explicit && lastIsHomeMode;
+    const islandMode = toolbarOnly ? Boolean(toolbarLayout?.home) : !cachedFound?.explicit && lastIsHomeMode;
     const visualIsland = shuttleState.active && shuttleState.holdFrames > 0 ? !shuttleState.targetIsHome : islandMode;
     const hasUrgentIslandActivity = Boolean(
       (mcpSignal.active && !mcpSignal.passiveGlow) ||
@@ -10892,6 +11664,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const statusDotEl = el("span", {
       class: "gb-dot",
       "data-s": dotState,
+      title: svcState !== "ready" ? null : needsPair ? tr("desktop.waiting")
+        : tr("desktop.connected") + " · " + tr(isConnectorActiveNow() ? "desktop.active" : "desktop.inactive"),
       "data-absorb": dotAbsorbing ? "true" : null,
     });
     const statusTextEl = contextInvalidated
@@ -10903,20 +11677,28 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           : null;
 
     const midExtras = [];
-    if (mcpSignal.active && mcpSignal.label) {
+    if (toolbarOnly && state.toast) {
+      midExtras.push(el("span", { class: "gb-toolbar-message", "data-tone": state.toast.tone, role: "status", text: state.toast.text, title: state.toast.text }));
+    } else if (mcpSignal.active && mcpSignal.label) {
       const livePill = el(
         "span",
         {
           class: "gb-bar-live",
-          "data-action": "open-records-live",
+          "data-action": mcpSignal.isProgress ? "open-notes-live" : "open-records-live",
           "data-risk": mcpSignal.risk,
           "data-fading": mcpSignal.fading ? "true" : null,
-          title: mcpSignal.fading
-            ? tr("overlay.barDoneHint", { label: mcpSignal.label })
-            : tr("overlay.barCallingHint", { label: mcpSignal.label }),
+          title: mcpSignal.isProgress
+            ? tr("overlay.barProgressHint", { label: mcpSignal.label })
+            : mcpSignal.fading
+              ? tr("overlay.barDoneHint", { label: mcpSignal.label })
+              : tr("overlay.barCallingHint", { label: mcpSignal.label }),
         },
         [el("span", { class: "gb-bar-live-text", text: mcpSignal.label })]
       );
+      if (mcpSignal.isProgress) {
+        livePill.style.cursor = "pointer";
+        livePill.addEventListener("click", () => openOrToggleDrawer("notes"));
+      }
       if (mcpSignal.fading && Number.isFinite(mcpSignal.fadeElapsedMs)) {
         livePill.style.animationDelay = `-${(mcpSignal.fadeElapsedMs / 1000).toFixed(3)}s`;
       }
@@ -10945,11 +11727,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
     }
 
-    const needsPair =
-      svcState === "ready" &&
-      dash?.enforcement === "active" &&
-      (dash?.connections?.length ?? 0) === 0;
-
     if (contextInvalidated) {
       const reloadBtn = el(
         "button",
@@ -10973,9 +11750,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           type: "button",
           class: "gb-bar-btn",
           "data-tone": "cobalt",
+          "data-action": "open-setup",
           "data-active": String(state.drawerTab === "setup"),
         },
-        [svgIcon("terminal", 12), el("span", { text: needsPair ? tr("overlay.barPairGemini") : tr("overlay.barConnectLocal") })]
+        [svgIcon("terminal", 12), el("span", { text: needsPair ? tr(toolbarOnly ? "desktop.waiting" : "overlay.barPairGemini") : tr("overlay.barConnectLocal") })]
       );
       guideBtn.addEventListener("click", () => openOrToggleDrawer("setup"));
       midExtras.push(el("span", { class: "gb-bar-sep", "aria-hidden": "true" }), guideBtn);
@@ -10989,6 +11767,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         text: tr("overlay.barPendingCount", { count: active.length }),
       });
       pendingBtn.addEventListener("click", () => {
+        if (toolbarOnly) {
+          const pending = active.find(item => item.status === "pending");
+          return transport.openTab(pending ? `approval:${pending.id}` : "records");
+        }
         state.cardMinimized = !state.cardMinimized;
         renderAll();
       });
@@ -11020,6 +11802,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (svcState === "ready" && !needsPair) {
       const isActivated = isConnectorActiveNow();
       const targetConnName = effectiveConnectorName();
+      const canFillTicket = dash?.capabilities?.sessionTickets && (toolbarOnly ? transport.supportsTickets : transport.chatTicket);
       const compactActivated = isActivated && !state.activatingConnector;
       const morphElapsed = state.activateMorph
         ? Math.max(0, performance.now() - state.activateMorph.startedAt)
@@ -11057,11 +11840,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           "data-morphing": isMorphing ? "true" : null,
           disabled: state.activatingConnector,
           title: isActivated
-            ? tr("overlay.barActivatedTitle", { name: targetConnName })
-            : dash?.capabilities?.sessionTickets
+            ? canFillTicket
+              ? tr("overlay.barFillTicketTitle")
+              : tr("overlay.barActivatedTitle", { name: targetConnName })
+            : canFillTicket
               ? tr("overlay.barActivateWithTicketTitle")
               : tr("overlay.barAttachTitle", { name: targetConnName }),
-          "aria-label": isActivated ? tr("overlay.barDeactivateAria", { name: targetConnName }) : tr("overlay.barActivateAria", { name: targetConnName }),
+          "aria-label": isActivated && canFillTicket
+            ? tr("overlay.barFillTicket")
+            : tr("overlay.barActivateAria", { name: targetConnName }),
         },
         activateContent
       );
@@ -11069,42 +11856,26 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         activateBtn.style.animationDelay = `-${(morphElapsed / 1000).toFixed(3)}s`;
       }
       activateBtn.addEventListener("click", (event) => {
-        if (transport.mode === "extension" && dash?.capabilities?.sessionTickets && !event.isTrusted) return;
-        if (isConnectorActiveNow()) triggerDeactivateConnector();
-        else triggerActivateConnector();
+        if ((toolbarOnly || (transport.mode === "extension" && dash?.capabilities?.sessionTickets)) && !event.isTrusted) return;
+        if (!canFillTicket || toolbarOnly) {
+          triggerActivateConnector();
+          return;
+        }
+        const pathname = location.pathname;
+        const cid = state.selectedConnectionId;
+        triggerActivateConnector()
+          .then((res) => {
+            if (destroyed || location.pathname !== pathname || state.selectedConnectionId !== cid) return;
+            if (res?.status === "menu_timeout" || res?.status === "not_found" || res?.status === "needs_choice") {
+              return fillCurrentChatTicket(pathname, cid);
+            }
+          })
+          .catch((err) => showToast(err.message, "error"));
       });
       right.append(activateBtn);
-      if (dash?.capabilities?.sessionTickets && transport.chatTicket) {
-        const fill = el(
-          "button",
-          {
-            type: "button",
-            class: "gb-bar-btn gb-bar-icon-btn",
-            "data-action": "fill-chat-ticket",
-            disabled: state.activatingConnector,
-            "aria-label": tr("overlay.barFillTicket"),
-            title: tr("overlay.barFillTicketTitle"),
-          },
-          [svgIcon("key", 13)]
-        );
-        fill.addEventListener("click", (event) => {
-          if (transport.mode === "extension" && !event.isTrusted) return;
-          const pathname = location.pathname;
-          const cid = state.selectedConnectionId;
-          triggerActivateConnector()
-            .then((res) => {
-              if (destroyed || location.pathname !== pathname || state.selectedConnectionId !== cid) return;
-              if (res?.status === "menu_timeout" || res?.status === "not_found" || res?.status === "needs_choice") {
-                return fillCurrentChatTicket(pathname, cid);
-              }
-            })
-            .catch((err) => showToast(err.message, "error"));
-        });
-        right.append(fill);
-      }
 
       if (typeof transport.enqueueNote === "function") {
-        const curBarPath = location.pathname || "/";
+        const curBarPath = currentChatPath();
         const queuedNotes = (Array.isArray(dash?.ownerNotes) ? dash.ownerNotes : []).filter((n) => {
           if (n.status !== "queued") return false;
           if (n.scope === "session" && n.sessionPath && !isHomeUrlPath(curBarPath)) {
@@ -11224,6 +11995,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const brandPill = el("span", { class: "gb-brand-pill", title: brandTitle }, [
         el("span", { text: "Gemini Bridge" }),
       ]);
+      if (toolbarOnly && svcState === "ready" && !needsPair) {
+        brandPill.setAttribute("role", "button");
+        brandPill.setAttribute("tabindex", "0");
+        brandPill.setAttribute("title", tr("overlay.barRecordsClickTitle"));
+        brandPill.addEventListener("click", () => openOrToggleDrawer("records"));
+        brandPill.addEventListener("keydown", event => {
+          if (event.key === "Enter" || event.key === " ") openOrToggleDrawer("records");
+        });
+      }
       const extraChildren = [statusDotEl, statusTextEl, ...midExtras];
       if (right.children.length > 0) {
         extraChildren.push(el("span", { class: "gb-island-sep", "aria-hidden": "true" }), right);
@@ -11369,7 +12149,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const shellChildren = [];
     if (glowPhase !== "off") {
       // 与权限确认卡片共用完全一致的相位同步公式，点亮与黯淡淡出全程不断档
-      const durMs = glowMode === "pending" ? 5600 : 3400;
+      const durMs = orbitDuration(glowMode === "pending");
       const orbitDelay = `-${((nowPerf % durMs) / 1000).toFixed(3)}s`;
       const haloOrbit = el("div", { class: "gb-bar-orbit" });
       haloOrbit.style.animationDelay = orbitDelay;
@@ -11405,10 +12185,928 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  const turnViewMap = new Map();
+  const turnProgressTracker = new TurnProgressTracker({
+    storage: transport.turnProgressStorage || null,
+    finishDebounceMs: transport.turnProgressFinishDebounceMs,
+    isHomePath: isHomeUrlPath,
+    onTurnFinalized: (turn) => {
+      if (destroyed) return;
+      for (const viewState of turnViewMap.values()) {
+        if (viewState.turnRef === turn || viewState.turnKey === turn.turnKey) {
+          viewState.manualConvOpen = null;
+          viewState.manualStepsOpen = null;
+        }
+      }
+      syncInlineProgressCard();
+    },
+  });
+
+  const NATIVE_STEPS_SELECTOR = [
+    "model-thoughts",
+    "thought-summary",
+    "thoughts-container",
+    "thinking-block",
+    "processing-state",
+    "task-progress",
+    ".thinking-header",
+    ".thinking-collapsible",
+    '[data-test-id="model-thoughts"]',
+    '[data-test-id="thoughts-container"]',
+    '[data-test-id="thought-summary"]',
+    '[data-test-id="thinking-block"]',
+    '[data-test-id="task-progress"]',
+    '[data-test-id="step-list"]',
+    ".thoughts-container",
+    ".model-thoughts",
+    ".thought-container",
+  ].join(", ");
+
+  function isUnsafeNativeStepCandidate(elNode, card) {
+    if (!elNode || elNode === card) return true;
+    if (card && (card.contains?.(elNode) || elNode.contains?.(card))) return true;
+    if (elNode.closest?.('[data-gb-inline-progress="1"]')) return true;
+    if (
+      elNode.matches?.("message-content, .markdown-main-panel, .markdown, .model-response-text, .response-content") ||
+      elNode.querySelector?.("message-content, .markdown-main-panel")
+    ) {
+      return true;
+    }
+    if (elNode.querySelector?.('[role="alert"], [role="dialog"], [data-gb-hijacked]')) return true;
+    for (const c of state.detectedConsentCards) {
+      const cEl = c?.cardEl;
+      if (cEl && (elNode === cEl || elNode.contains?.(cEl) || cEl.contains?.(elNode))) return true;
+    }
+    return false;
+  }
+
+  function findSafeNativeStepNodes(targetResp, card) {
+    if (!targetResp || typeof targetResp.querySelectorAll !== "function") return [];
+    const raw = [...targetResp.querySelectorAll(NATIVE_STEPS_SELECTOR)];
+    const safe = [];
+    for (const node of raw) {
+      if (isUnsafeNativeStepCandidate(node, card)) continue;
+      if (safe.some((parent) => parent === node || parent.contains?.(node))) continue;
+      safe.push(node);
+    }
+    return safe;
+  }
+
+  function restoreUnownedNativeSteps(ownedSet = null) {
+    for (const node of document.querySelectorAll('[data-gb-native-steps-hidden="1"]')) {
+      if (!ownedSet || !ownedSet.has(node)) {
+        node.removeAttribute("data-gb-native-steps-hidden");
+      }
+    }
+  }
+
+  function setNativeNodesHidden(nodes, hidden) {
+    for (const node of nodes) {
+      if (hidden) {
+        if (node.getAttribute?.("data-gb-native-steps-hidden") !== "1") {
+          node.setAttribute("data-gb-native-steps-hidden", "1");
+        }
+      } else if (node.getAttribute?.("data-gb-native-steps-hidden") === "1") {
+        node.removeAttribute("data-gb-native-steps-hidden");
+      }
+    }
+  }
+
+  function clearInlineProgressCards(keepSet = null) {
+    for (const node of document.querySelectorAll('[data-gb-inline-progress="1"]')) {
+      if (!keepSet || !keepSet.has(node)) node.remove();
+    }
+    if (!keepSet) {
+      turnViewMap.clear();
+      restoreUnownedNativeSteps(null);
+    } else {
+      for (const [k, v] of turnViewMap.entries()) {
+        if (!v?.card || !keepSet.has(v.card)) turnViewMap.delete(k);
+      }
+    }
+  }
+
+  function alignInlineProgressCard(card, mountHost) {
+    if (!card || !mountHost || typeof mountHost.getBoundingClientRect !== "function") return;
+    const hostRect = mountHost.getBoundingClientRect();
+    if (!hostRect || hostRect.width < 120) return;
+
+    let refRect = null;
+    const candidates = mountHost.querySelectorAll("p, ul, ol, h1, h2, h3, pre, blockquote");
+    for (const elNode of candidates) {
+      if (elNode === card || card.contains?.(elNode) || elNode.closest?.('[data-gb-inline-progress="1"]')) continue;
+      if (typeof elNode.getBoundingClientRect !== "function") continue;
+      const r = elNode.getBoundingClientRect();
+      if (r && r.width >= 120 && r.height >= 10 && (r.width < hostRect.width - 24 || r.left - hostRect.left > 16)) {
+        refRect = r;
+        break;
+      }
+    }
+
+    if (!refRect) {
+      const pillEl = cachedFound?.pill;
+      if (pillEl && typeof pillEl.getBoundingClientRect === "function") {
+        const pr = pillEl.getBoundingClientRect();
+        if (pr && pr.width >= 300 && (pr.width < hostRect.width - 24 || pr.left - hostRect.left > 16)) {
+          refRect = pr;
+        }
+      }
+    }
+
+    if (!refRect) {
+      if (card.style.marginLeft) card.style.marginLeft = "";
+      if (card.style.maxWidth) card.style.maxWidth = "";
+      return;
+    }
+
+    const offsetLeft = Math.max(0, Math.round(refRect.left - hostRect.left));
+    const targetWidth = Math.max(240, Math.round(refRect.width));
+    card.style.marginLeft = offsetLeft > 4 ? `${offsetLeft}px` : "";
+    card.style.maxWidth = `${targetWidth}px`;
+  }
+
+  function realignAllInlineProgressCards() {
+    for (const viewState of turnViewMap.values()) {
+      if (viewState?.card && viewState?.mountHost) {
+        alignInlineProgressCard(viewState.card, viewState.mountHost);
+      }
+    }
+  }
+
+  function createInlineProgressPlanIcon(status, options = {}) {
+    const morphDone = Boolean(options?.morphDone && status === "done");
+    const wrap = document.createElement("span");
+    wrap.className = "gb-inline-progress-plan-ico";
+    wrap.setAttribute("aria-hidden", "true");
+    if (morphDone) {
+      wrap.setAttribute("data-morph-done", "1");
+    }
+    if (typeof document.createElementNS === "function") {
+      const ns = "http://www.w3.org/2000/svg";
+      const makeSvg = (cls = "") => {
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("width", "15");
+        svg.setAttribute("height", "15");
+        svg.setAttribute("viewBox", "0 0 16 16");
+        svg.setAttribute("fill", "none");
+        if (cls) svg.setAttribute("class", cls);
+        return svg;
+      };
+      const makeRing = (stroke, cls = "") => {
+        const c = document.createElementNS(ns, "circle");
+        c.setAttribute("cx", "8");
+        c.setAttribute("cy", "8");
+        c.setAttribute("r", "6.25");
+        c.setAttribute("stroke-width", "1.4");
+        c.setAttribute("stroke", stroke);
+        if (cls) c.setAttribute("class", cls);
+        return c;
+      };
+      if (status === "done") {
+        if (morphDone) {
+          const outSvg = makeSvg("gb-plan-morph-out");
+          const outRing = makeRing("#60a5fa");
+          const outDot = document.createElementNS(ns, "circle");
+          outDot.setAttribute("cx", "8");
+          outDot.setAttribute("cy", "8");
+          outDot.setAttribute("r", "2.6");
+          outDot.setAttribute("fill", "#60a5fa");
+          outSvg.append(outRing, outDot);
+          wrap.append(outSvg);
+        }
+        const svg = makeSvg(morphDone ? "gb-plan-morph-in" : "");
+        const circle = makeRing("#4ade80");
+        const path = document.createElementNS(ns, "path");
+        path.setAttribute("d", "M5.2 8.2L7.1 10.1L10.9 6.1");
+        path.setAttribute("stroke", "#4ade80");
+        path.setAttribute("stroke-width", "1.5");
+        path.setAttribute("stroke-linecap", "round");
+        path.setAttribute("stroke-linejoin", "round");
+        if (morphDone) path.setAttribute("class", "gb-plan-check");
+        svg.append(circle, path);
+        wrap.append(svg);
+        return wrap;
+      }
+      const svg = makeSvg();
+      if (status === "in_progress") {
+        const circle = makeRing("#60a5fa", "gb-plan-ring");
+        const dot = document.createElementNS(ns, "circle");
+        dot.setAttribute("cx", "8");
+        dot.setAttribute("cy", "8");
+        dot.setAttribute("r", "2.6");
+        dot.setAttribute("fill", "#60a5fa");
+        dot.setAttribute("class", "gb-plan-dot");
+        svg.append(circle, dot);
+      } else if (status === "blocked") {
+        const circle = makeRing("#f87171");
+        const line = document.createElementNS(ns, "path");
+        line.setAttribute("d", "M8 4.8V8.6M8 10.9V11.2");
+        line.setAttribute("stroke", "#f87171");
+        line.setAttribute("stroke-width", "1.5");
+        line.setAttribute("stroke-linecap", "round");
+        svg.append(circle, line);
+      } else {
+        const circle = makeRing("currentColor");
+        circle.setAttribute("stroke-opacity", "0.35");
+        svg.append(circle);
+      }
+      wrap.append(svg);
+      return wrap;
+    }
+    const glyph = { done: "✓", in_progress: "●", blocked: "!", pending: "○" };
+    wrap.textContent = glyph[status] || "○";
+    return wrap;
+  }
+
+  function appendInlineRichText(elNode, text) {
+    const raw = String(text ?? "");
+    const parts = raw.split(/(`[^`\n]+`)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.length >= 3 && part.startsWith("`") && part.endsWith("`")) {
+        const code = document.createElement("code");
+        code.textContent = part.slice(1, -1);
+        elNode.append(code);
+      } else {
+        elNode.append(part);
+      }
+    }
+  }
+
+  function formatInlineProgressOriginLabel(turn, now = Date.now()) {
+    const isLive = turn.status === "live";
+    const elapsedMs = isLive ? Math.max(0, now - turn.startedAt) : turn.elapsedMs;
+    const elapsedText = formatElapsedDuration(elapsedMs, tr);
+    return elapsedText
+      ? `${tr("overlay.progressMidTurnBadge")} · ${elapsedText}`
+      : tr("overlay.progressMidTurnBadge");
+  }
+
+  function createNativeSwapIcon() {
+    if (typeof document.createElementNS === "function") {
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("width", "14");
+      svg.setAttribute("height", "14");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "2");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      svg.setAttribute("aria-hidden", "true");
+      for (const d of [
+        "M16 3l4 4-4 4",
+        "M20 7H4",
+        "M8 21l-4-4 4-4",
+        "M4 17h16",
+      ]) {
+        const p = document.createElementNS(ns, "path");
+        p.setAttribute("d", d);
+        svg.append(p);
+      }
+      return svg;
+    }
+    const span = document.createElement("span");
+    span.setAttribute("aria-hidden", "true");
+    span.textContent = "⇄";
+    return span;
+  }
+
+  function applyInlineProgressToggleState(card, isLive, convOpen, stepsOpen) {
+    const tickerOverflow = card.getAttribute("data-ticker-overflow") === "true";
+    const inTicker = card.getAttribute("data-ticker") === "true" && tickerOverflow;
+    const convExpanded = Boolean(convOpen && !inTicker);
+    card.setAttribute("data-live", isLive ? "true" : "false");
+    card.setAttribute("data-conv-open", convOpen ? "true" : "false");
+    card.setAttribute("data-conv-expanded", convExpanded ? "true" : "false");
+    card.setAttribute("data-steps-open", stepsOpen ? "true" : "false");
+    card.setAttribute("data-collapsed", !convOpen && !stepsOpen ? "true" : "false");
+    const convBtn = card.querySelector('[data-gb-inline-progress-conv-toggle="1"]');
+    if (convBtn) convBtn.setAttribute("aria-expanded", convExpanded ? "true" : "false");
+    const stepsBtn = card.querySelector('[data-gb-inline-progress-steps-toggle="1"]');
+    if (stepsBtn) stepsBtn.setAttribute("aria-expanded", stepsOpen ? "true" : "false");
+  }
+
+  function tickLiveInlineProgressElapsed() {
+    if (destroyed || document.hidden) return;
+    const now = Date.now();
+    for (const viewState of turnViewMap.values()) {
+      const turn = viewState?.turnRef;
+      if (!turn || turn.status !== "live" || !viewState.card) continue;
+      const labelNode = viewState.card.querySelector('[data-gb-inline-progress-label="1"]');
+      if (labelNode) {
+        const nextText = formatInlineProgressOriginLabel(turn, now);
+        if (labelNode.textContent !== nextText) {
+          labelNode.textContent = nextText;
+        }
+      }
+      const runningMetaNodes = viewState.card.querySelectorAll?.('[data-gb-inline-progress-tool-elapsed="1"]') ?? [];
+      for (const node of runningMetaNodes) {
+        const startedAt = Number(node.getAttribute?.("data-started-at"));
+        if (!Number.isFinite(startedAt) || startedAt <= 0) continue;
+        const durText = formatToolDuration(Math.max(1000, now - startedAt), tr);
+        const stLabel = buildToolStatusLabel("running");
+        const nextMeta = durText ? `${stLabel} · ${durText}` : stLabel;
+        if (node.textContent !== nextMeta) node.textContent = nextMeta;
+      }
+    }
+  }
+
+  function createInlineProgressNoteRow(entry) {
+    const status = String(entry.status || "queued");
+    const row = document.createElement("div");
+    row.className = "gb-inline-progress-note gb-inline-progress-item";
+    row.setAttribute("data-gb-inline-progress-note", "1");
+    row.setAttribute("data-note-id", String(entry.id || ""));
+    row.setAttribute("data-status", status);
+
+    const badge = document.createElement("span");
+    badge.className = "gb-inline-progress-note-badge";
+    badge.textContent = tr("overlay.progressNoteBadge");
+
+    const text = document.createElement("span");
+    text.className = "gb-inline-progress-note-text";
+    text.textContent = String(entry.text || "");
+
+    const statusWrap = document.createElement("span");
+    statusWrap.className = "gb-inline-progress-note-status";
+    const dot = document.createElement("span");
+    dot.className = "gb-inline-progress-note-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const statusKey = `overlay.progressNoteStatus.${status}`;
+    const statusLabel = tr(statusKey);
+    const statusText = document.createElement("span");
+    statusText.textContent = statusLabel === statusKey ? status : statusLabel;
+    statusWrap.append(dot, statusText);
+
+    row.append(badge, text, statusWrap);
+    return row;
+  }
+
+  function buildToolStatusLabel(status) {
+    const key = `overlay.progressToolStatus.${status}`;
+    const translated = tr(key);
+    return translated === key ? String(status || "") : translated;
+  }
+
+  function createInlineProgressToolRow(entry, viewState) {
+    const isGroup = entry.type === "tool_group";
+    const rowId = String(entry.id || "");
+    const isOpen = viewState.expandedTools.has(rowId);
+    const status = isGroup ? "succeeded" : String(entry.status || "succeeded");
+
+    const row = document.createElement("div");
+    row.className = "gb-inline-progress-tool gb-inline-progress-item";
+    row.setAttribute("data-gb-inline-progress-tool", "1");
+    row.setAttribute("data-tool-id", rowId);
+    row.setAttribute("data-status", status);
+    row.setAttribute("data-open", isOpen ? "true" : "false");
+    if (isGroup) row.setAttribute("data-tool-group", "1");
+
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "gb-inline-progress-tool-head";
+    head.setAttribute("data-gb-inline-progress-tool-toggle", "1");
+    head.setAttribute("aria-expanded", isOpen ? "true" : "false");
+
+    const dot = document.createElement("span");
+    dot.className = "gb-inline-progress-tool-dot";
+    dot.setAttribute("aria-hidden", "true");
+
+    const title = document.createElement("span");
+    title.className = "gb-inline-progress-tool-title";
+    title.textContent = isGroup
+      ? tr("overlay.progressToolReadGroup", { count: entry.items.length })
+      : formatToolRowTitle(entry, tr, formatAction);
+
+    const meta = document.createElement("span");
+    meta.className = "gb-inline-progress-tool-meta";
+    if (!isGroup) {
+      const stLabel = buildToolStatusLabel(status);
+      if (status === "running") {
+        const startedAt = Number(entry.startedAtMs || entry.ts || 0);
+        const liveDur = startedAt > 0 && Date.now() - startedAt >= 1000
+          ? formatToolDuration(Date.now() - startedAt, tr)
+          : "";
+        meta.setAttribute("data-gb-inline-progress-tool-elapsed", "1");
+        if (startedAt > 0) meta.setAttribute("data-started-at", String(startedAt));
+        meta.textContent = liveDur ? `${stLabel} · ${liveDur}` : stLabel;
+      } else {
+        const dur = formatToolDuration(entry.durationMs, tr);
+        meta.textContent = dur ? `${stLabel} · ${dur}` : stLabel;
+      }
+    }
+
+    const chev = document.createElement("span");
+    chev.className = "gb-inline-progress-tool-chev";
+    chev.setAttribute("aria-hidden", "true");
+    chev.textContent = "›";
+
+    head.append(dot, title);
+    if (meta.textContent) head.append(meta);
+    head.append(chev);
+
+    head.addEventListener("click", (ev) => {
+      ev?.preventDefault?.();
+      ev?.stopPropagation?.();
+      const nextOpen = row.getAttribute("data-open") !== "true";
+      if (nextOpen) viewState.expandedTools.add(rowId);
+      else viewState.expandedTools.delete(rowId);
+      row.setAttribute("data-open", nextOpen ? "true" : "false");
+      head.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+    });
+
+    const body = document.createElement("div");
+    body.className = "gb-inline-progress-tool-body";
+    const bodyInner = document.createElement("div");
+    bodyInner.className = "gb-inline-progress-tool-body-inner";
+    const detail = document.createElement("div");
+    detail.className = "gb-inline-progress-tool-detail";
+
+    if (isGroup) {
+      const ul = document.createElement("ul");
+      ul.className = "gb-inline-progress-tool-sublist";
+      for (const sub of entry.items) {
+        const li = document.createElement("li");
+        li.className = "gb-inline-progress-tool-subitem";
+        const subTitle = document.createElement("span");
+        subTitle.textContent = sub.summary || formatToolRowTitle(sub, tr, formatAction);
+        const subDur = document.createElement("span");
+        subDur.className = "gb-inline-progress-tool-meta";
+        subDur.textContent = formatToolDuration(sub.durationMs, tr);
+        li.append(subTitle);
+        if (subDur.textContent) li.append(subDur);
+        ul.append(li);
+      }
+      detail.append(ul);
+    } else {
+      const summaryLine = document.createElement("div");
+      summaryLine.textContent = entry.summary || formatAction(entry.action, entry.actionLabel);
+      detail.append(summaryLine);
+
+      const metaParts = [];
+      if (entry.projectId) metaParts.push(entry.projectId);
+      metaParts.push(buildToolStatusLabel(status));
+      const dur = formatToolDuration(entry.durationMs, tr);
+      if (dur) metaParts.push(dur);
+      const metaLine = document.createElement("div");
+      metaLine.className = "gb-inline-progress-tool-detail-meta";
+      metaLine.textContent = metaParts.join(" · ");
+      detail.append(metaLine);
+
+      if (entry.log) {
+        const logLine = document.createElement("div");
+        logLine.className = "gb-inline-progress-tool-detail-meta";
+        logLine.textContent = entry.log;
+        detail.append(logLine);
+      }
+    }
+
+    bodyInner.append(detail);
+    body.append(bodyInner);
+    row.append(head, body);
+    return row;
+  }
+
+  function renderTurnProgressCard(domTurnKey, turn, targetResp, force = false) {
+    let viewState = turnViewMap.get(domTurnKey);
+    if (!viewState) {
+      viewState = {
+        turnKey: domTurnKey,
+        turnRef: turn,
+        card: null,
+        mountedTarget: null,
+        mountHost: null,
+        lastContentKey: "",
+        manualConvOpen: null,
+        manualStepsOpen: null,
+        showNativeSteps: false,
+        nativeNodes: [],
+        expandedTools: new Set(),
+        planStatusByKey: new Map(),
+        tickerExpanded: false,
+        userScrolledUp: false,
+        lastScrollTop: null,
+        autoScrollUntil: 0,
+        seenItemIds: new Set(),
+      };
+      turnViewMap.set(domTurnKey, viewState);
+    } else {
+      viewState.turnRef = turn;
+    }
+
+    const isLive = turn.status === "live";
+    const latestPlan = Array.isArray(turn.plan) ? turn.plan : [];
+    const hasSteps = latestPlan.length > 0;
+    const convOpen = viewState.manualConvOpen !== null ? viewState.manualConvOpen : isLive;
+    const stepsOpen = hasSteps
+      ? (viewState.manualStepsOpen !== null ? viewState.manualStepsOpen : isLive)
+      : false;
+    const doneCount = latestPlan.filter((i) => i?.status === "done").length;
+    const allDone = hasSteps && doneCount === latestPlan.length;
+    const originText = formatInlineProgressOriginLabel(turn);
+    const displayTimeline = buildDisplayTimeline(turn.timeline);
+
+    const mountHost =
+      targetResp.querySelector(".markdown-main-panel, .markdown, message-content, .model-response-text, .response-content") ||
+      targetResp;
+    let card = viewState.card;
+    if (!card || !targetResp.contains?.(card)) {
+      card = targetResp.querySelector('[data-gb-inline-progress="1"]');
+    }
+
+    const nativeNodes = findSafeNativeStepNodes(targetResp, card);
+    viewState.nativeNodes = nativeNodes;
+    const hasNativeToggle = state.replaceNativeSteps && nativeNodes.length > 0;
+    const shouldHideNative = hasNativeToggle && !viewState.showNativeSteps;
+    setNativeNodesHidden(nativeNodes, shouldHideNative);
+
+    const tickerOverflow = displayTimeline.length >= 4;
+    const tickerActive = Boolean(isLive && convOpen && !viewState.tickerExpanded);
+
+    const contentKey = JSON.stringify([
+      displayTimeline.map((item) =>
+        item.type === "message"
+          ? ["m", item.id, item.summary]
+          : item.type === "note"
+            ? ["n", item.id, item.text, item.status]
+            : item.type === "tool_group"
+              ? ["g", item.id, item.items.map((x) => [x.id, x.summary, x.durationMs ?? 0])]
+              : ["t", item.id, item.action, item.status, item.summary, item.durationMs ?? 0, item.log ?? ""]
+      ),
+      turn.stage,
+      turn.step ?? "",
+      Boolean(turn.needAttention),
+      latestPlan.map((i) => [i?.item, i?.status]),
+      isLive ? "live" : originText,
+      tr("overlay.progressMidTurnBadge"),
+      hasNativeToggle,
+      tickerActive,
+    ]);
+
+    // 内容未变时仅就地更新展开态与耗时文案，保证 CSS 过渡动画不被打断
+    if (!force && card && viewState.mountedTarget === targetResp && viewState.lastContentKey === contentKey) {
+      const labelNode = card.querySelector('[data-gb-inline-progress-label="1"]');
+      if (labelNode && labelNode.textContent !== originText) {
+        labelNode.textContent = originText;
+      }
+      const nativeBtn = card.querySelector('[data-gb-inline-progress-native-toggle="1"]');
+      if (nativeBtn) {
+        const nativeLabel = viewState.showNativeSteps
+          ? tr("overlay.progressHideNative")
+          : tr("overlay.progressShowNative");
+        nativeBtn.setAttribute("aria-pressed", viewState.showNativeSteps ? "true" : "false");
+        nativeBtn.setAttribute("title", nativeLabel);
+        nativeBtn.setAttribute("aria-label", nativeLabel);
+      }
+      applyInlineProgressToggleState(card, isLive, convOpen, stepsOpen);
+      if (card.parentElement !== mountHost || mountHost.firstChild !== card) {
+        mountHost.insertBefore(card, mountHost.firstChild);
+      }
+      alignInlineProgressCard(card, mountHost);
+      viewState.card = card;
+      viewState.mountHost = mountHost;
+      return { card, hiddenNativeNodes: shouldHideNative ? nativeNodes : [] };
+    }
+
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "gb-inline-progress";
+      card.setAttribute("data-gb-inline-progress", "1");
+    }
+    card.setAttribute("data-turn-key", domTurnKey);
+    card.setAttribute("data-progress-id", String(turn.latestProgressId ?? ""));
+    card.setAttribute("data-stage", String(turn.stage ?? "explore"));
+    card.setAttribute("data-attention", turn.needAttention ? "true" : "false");
+    card.setAttribute("data-all-done", allDone ? "true" : "false");
+    card.setAttribute("data-ticker", tickerActive ? "true" : "false");
+    card.setAttribute("data-ticker-overflow", tickerOverflow ? "true" : "false");
+
+    const bar = document.createElement("div");
+    bar.className = "gb-inline-progress-bar";
+
+    const convBtn = document.createElement("button");
+    convBtn.type = "button";
+    convBtn.className = "gb-inline-progress-conv-btn";
+    convBtn.setAttribute("data-gb-inline-progress-conv-toggle", "1");
+    const convLabel = document.createElement("span");
+    convLabel.setAttribute("data-gb-inline-progress-label", "1");
+    convLabel.textContent = originText;
+    const chevron = document.createElement("span");
+    chevron.className = "gb-inline-progress-chevron";
+    chevron.setAttribute("aria-hidden", "true");
+    chevron.textContent = "›";
+    convBtn.append(convLabel, chevron);
+    convBtn.addEventListener("click", (ev) => {
+      ev?.preventDefault?.();
+      ev?.stopPropagation?.();
+      const liveNow = card.getAttribute("data-live") === "true";
+      const curConv = card.getAttribute("data-conv-open") === "true";
+      const curSteps = card.getAttribute("data-steps-open") === "true";
+      const overflowNow = card.getAttribute("data-ticker-overflow") === "true";
+      if (liveNow && curConv && overflowNow) {
+        viewState.tickerExpanded = !viewState.tickerExpanded;
+        if (!viewState.tickerExpanded) viewState.userScrolledUp = false;
+        renderTurnProgressCard(domTurnKey, turn, targetResp, true);
+        return;
+      }
+      const nextConv = !curConv;
+      viewState.manualConvOpen = nextConv;
+      applyInlineProgressToggleState(card, liveNow, nextConv, curSteps);
+    });
+    bar.append(convBtn);
+
+    if (hasSteps) {
+      const stepsBtn = document.createElement("button");
+      stepsBtn.type = "button";
+      stepsBtn.className = "gb-inline-progress-steps-btn";
+      stepsBtn.setAttribute("data-gb-inline-progress-steps-toggle", "1");
+      const ring = document.createElement("span");
+      ring.className = "gb-inline-progress-ring";
+      ring.setAttribute("aria-hidden", "true");
+      const stepsLabel = document.createElement("span");
+      stepsLabel.textContent = tr("overlay.progressSteps", { done: doneCount, total: latestPlan.length });
+      stepsBtn.append(ring, stepsLabel);
+      stepsBtn.addEventListener("click", (ev) => {
+        ev?.preventDefault?.();
+        ev?.stopPropagation?.();
+        const curConv = card.getAttribute("data-conv-open") === "true";
+        const nextSteps = card.getAttribute("data-steps-open") !== "true";
+        viewState.manualStepsOpen = nextSteps;
+        applyInlineProgressToggleState(card, card.getAttribute("data-live") === "true", curConv, nextSteps);
+      });
+      bar.append(stepsBtn);
+    }
+
+    if (turn.needAttention) {
+      const attn = document.createElement("span");
+      attn.className = "gb-inline-progress-attn";
+      attn.textContent = tr("overlay.progressAttention");
+      bar.append(attn);
+    }
+
+    const buildNativeToggleBtn = () => {
+      const nativeBtn = document.createElement("button");
+      nativeBtn.type = "button";
+      nativeBtn.className = "gb-inline-progress-native-btn";
+      nativeBtn.setAttribute("data-gb-inline-progress-native-toggle", "1");
+      const nativeLabel = viewState.showNativeSteps
+        ? tr("overlay.progressHideNative")
+        : tr("overlay.progressShowNative");
+      nativeBtn.setAttribute("aria-pressed", viewState.showNativeSteps ? "true" : "false");
+      nativeBtn.setAttribute("title", nativeLabel);
+      nativeBtn.setAttribute("aria-label", nativeLabel);
+      nativeBtn.append(createNativeSwapIcon());
+      nativeBtn.addEventListener("click", (ev) => {
+        ev?.preventDefault?.();
+        ev?.stopPropagation?.();
+        viewState.showNativeSteps = !viewState.showNativeSteps;
+        const latestNative = findSafeNativeStepNodes(targetResp, card);
+        viewState.nativeNodes = latestNative;
+        setNativeNodesHidden(latestNative, state.replaceNativeSteps && !viewState.showNativeSteps);
+        const nextLabel = viewState.showNativeSteps
+          ? tr("overlay.progressHideNative")
+          : tr("overlay.progressShowNative");
+        nativeBtn.setAttribute("aria-pressed", viewState.showNativeSteps ? "true" : "false");
+        nativeBtn.setAttribute("title", nextLabel);
+        nativeBtn.setAttribute("aria-label", nextLabel);
+      });
+      return nativeBtn;
+    };
+
+    if (hasNativeToggle && !hasSteps) {
+      bar.append(buildNativeToggleBtn());
+    }
+
+    const children = [bar];
+
+    if (hasSteps) {
+      const stepsSec = document.createElement("div");
+      stepsSec.className = "gb-inline-progress-section gb-inline-progress-steps-sec";
+      const stepsInner = document.createElement("div");
+      stepsInner.className = "gb-inline-progress-section-inner";
+      const stepsCard = document.createElement("div");
+      stepsCard.className = "gb-inline-progress-steps-card";
+      if (hasNativeToggle) {
+        stepsCard.setAttribute("data-has-native-btn", "1");
+        stepsCard.append(buildNativeToggleBtn());
+      }
+      const ul = document.createElement("ul");
+      ul.className = "gb-inline-progress-plan";
+      const prevPlanStatuses = viewState.planStatusByKey instanceof Map ? viewState.planStatusByKey : new Map();
+      const nextPlanStatuses = new Map();
+      for (let planIdx = 0; planIdx < latestPlan.length; planIdx++) {
+        const item = latestPlan[planIdx];
+        const st = item?.status || "pending";
+        const itemText = String(item?.item || "");
+        const planKey = `${planIdx}:${itemText}`;
+        const prevSt = prevPlanStatuses.get(planKey);
+        const morphDone = Boolean(prevSt && prevSt !== "done" && st === "done");
+        nextPlanStatuses.set(planKey, st);
+        const li = document.createElement("li");
+        li.className = "gb-inline-progress-plan-item";
+        li.setAttribute("data-status", st);
+        const txt = document.createElement("span");
+        txt.textContent = itemText;
+        li.append(createInlineProgressPlanIcon(st, { morphDone }), txt);
+        ul.append(li);
+      }
+      viewState.planStatusByKey = nextPlanStatuses;
+      stepsCard.append(ul);
+      stepsInner.append(stepsCard);
+      stepsSec.append(stepsInner);
+      children.push(stepsSec);
+    }
+
+    const convSec = document.createElement("div");
+    convSec.className = "gb-inline-progress-section gb-inline-progress-conv-sec";
+    const convInner = document.createElement("div");
+    convInner.className = "gb-inline-progress-section-inner";
+    const convViewport = document.createElement("div");
+    convViewport.className = "gb-inline-progress-conv-viewport";
+    convViewport.setAttribute("data-gb-inline-progress-viewport", "1");
+    convViewport.addEventListener("scroll", () => {
+      const sh = Number(convViewport.scrollHeight || 0);
+      const st = Number(convViewport.scrollTop || 0);
+      const ch = Number(convViewport.clientHeight || 0);
+      viewState.lastScrollTop = st;
+      if (Date.now() < Number(viewState.autoScrollUntil || 0)) return;
+      if (sh > ch) {
+        viewState.userScrolledUp = sh - st - ch > 24;
+      }
+    });
+    const convList = document.createElement("div");
+    convList.className = "gb-inline-progress-conv-list";
+    const historyCutoff = Math.max(0, displayTimeline.length - 2);
+    let hasNewItems = false;
+    for (let idx = 0; idx < displayTimeline.length; idx++) {
+      const entry = displayTimeline[idx];
+      const itemKey = `${entry.type}:${entry.id || idx}`;
+      const isNewItem = isLive && !viewState.seenItemIds.has(itemKey);
+      if (isNewItem) hasNewItems = true;
+      viewState.seenItemIds.add(itemKey);
+      let rowNode;
+      if (entry.type === "message") {
+        const p = document.createElement("p");
+        p.className = "gb-inline-progress-msg gb-inline-progress-item";
+        appendInlineRichText(p, entry.summary);
+        rowNode = p;
+      } else if (entry.type === "note") {
+        rowNode = createInlineProgressNoteRow(entry);
+      } else {
+        rowNode = createInlineProgressToolRow(entry, viewState);
+      }
+      if (tickerActive && idx < historyCutoff) {
+        rowNode.setAttribute("data-history", "true");
+      }
+      if (isNewItem) {
+        rowNode.setAttribute("data-enter", "1");
+      }
+      convList.append(rowNode);
+    }
+    convViewport.append(convList);
+    convInner.append(convViewport);
+    const convHorizon = document.createElement("div");
+    convHorizon.className = "gb-inline-progress-horizon";
+    convHorizon.setAttribute("aria-hidden", "true");
+    if (hasNewItems && isLive) {
+      convHorizon.setAttribute("data-pulse", "1");
+    }
+    convInner.append(convHorizon);
+    convSec.append(convInner);
+    children.push(convSec);
+
+    const wasTicker = card.getAttribute("data-ticker") === "true";
+    const prevViewport = wasTicker ? card.querySelector?.('[data-gb-inline-progress-viewport="1"]') : null;
+    const prevScrollTop = !wasTicker
+      ? null
+      : prevViewport && typeof prevViewport.scrollTop === "number"
+        ? prevViewport.scrollTop
+        : typeof viewState.lastScrollTop === "number"
+          ? viewState.lastScrollTop
+          : null;
+
+    card.replaceChildren(...children);
+    applyInlineProgressToggleState(card, isLive, convOpen, stepsOpen);
+
+    if (card.parentElement !== mountHost || mountHost.firstChild !== card) {
+      mountHost.insertBefore(card, mountHost.firstChild);
+    }
+    alignInlineProgressCard(card, mountHost);
+
+    if (tickerActive && typeof convViewport.scrollHeight === "number") {
+      const maxScroll = Math.max(0, convViewport.scrollHeight - (Number(convViewport.clientHeight) || 0));
+      if (viewState.userScrolledUp && prevScrollTop !== null) {
+        const keepTop = Math.min(prevScrollTop, maxScroll);
+        convViewport.scrollTop = keepTop;
+        viewState.lastScrollTop = keepTop;
+      } else {
+        convViewport.scrollTop = maxScroll;
+        viewState.lastScrollTop = maxScroll;
+        const scrollDelta = prevScrollTop !== null ? maxScroll - prevScrollTop : 0;
+        if (hasNewItems && scrollDelta > 2) {
+          const reduceMotion = Boolean(
+            typeof window !== "undefined" &&
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          );
+          if (!reduceMotion && typeof convList.animate === "function") {
+            const shiftPx = Math.min(scrollDelta, 140);
+            try {
+              convList.animate(
+                [{ transform: `translateY(${shiftPx}px)` }, { transform: "translateY(0)" }],
+                { duration: 300, easing: "cubic-bezier(.22, 1, .36, 1)" }
+              );
+            } catch {}
+          }
+        }
+      }
+    }
+
+    viewState.card = card;
+    viewState.mountedTarget = targetResp;
+    viewState.mountHost = mountHost;
+    viewState.lastContentKey = contentKey;
+    return { card, hiddenNativeNodes: shouldHideNative ? nativeNodes : [] };
+  }
+
+  function isTypingMidLiveTurn(doc, responses = null) {
+    if (!turnProgressTracker?.activeTurn) return false;
+    if (!composerHasDraftText(doc)) return false;
+    const list = responses || doc.querySelectorAll('model-response, [data-test-id="model-response"]');
+    const last = list.length > 0 ? list[list.length - 1] : null;
+    // Gemini 在生成中一旦输入框有字，就会把「停止」按钮切回「发送」按钮；
+    // 只要最新回复尚未出现完成态标记（aria-busy="false" / settled / message-actions），就视为仍在生成中。
+    return Boolean(last && !isResponseVisuallySettled(last));
+  }
+
+  function syncInlineProgressCard(force = false) {
+    if (destroyed || toolbarOnly || transport.reviewOnly) return;
+    const progressAll = Array.isArray(state.dashboard?.progressUpdates) ? state.dashboard.progressUpdates : [];
+    const activeCalls = Array.isArray(state.dashboard?.activeCalls) ? state.dashboard.activeCalls : [];
+    const curPath = currentChatPath();
+    const responses = document.querySelectorAll('model-response, [data-test-id="model-response"]');
+    const userTurns = allUserTurns(document);
+    const generatingNow = isGeminiGenerating(document) || isTypingMidLiveTurn(document, responses);
+
+    const matched = turnProgressTracker.sync({
+      curPath,
+      responses,
+      userTurns,
+      generating: generatingNow,
+      domMcpCalling: state.domMcpCalling,
+      progressUpdates: progressAll,
+      activeCalls,
+      activities: state.activities,
+      ownerNotes: Array.isArray(state.dashboard?.ownerNotes) ? state.dashboard.ownerNotes : [],
+      onHydrated: () => {
+        if (!destroyed) syncInlineProgressCard();
+      },
+      checkStillIdle: () => {
+        if (destroyed) return false;
+        const latestResps = document.querySelectorAll('model-response, [data-test-id="model-response"]');
+        const last = latestResps.length > 0 ? latestResps[latestResps.length - 1] : null;
+        const respBusy = Boolean(
+          last &&
+            (last.getAttribute?.("aria-busy") === "true" ||
+              last.getAttribute?.("data-turn-status") === "streaming")
+        );
+        const nowPath = currentChatPath();
+        const hasCall = (state.dashboard?.activeCalls ?? []).some(
+          (c) => c && (isHomeUrlPath(nowPath) ? true : Boolean(c.sessionPath) && c.sessionPath === nowPath)
+        );
+        return (
+          !respBusy &&
+          !isGeminiGenerating(document) &&
+          !isTypingMidLiveTurn(document, latestResps) &&
+          !hasCall &&
+          !state.domMcpCalling
+        );
+      },
+    });
+
+    if (matched.length === 0) {
+      clearInlineProgressCards();
+      return;
+    }
+
+    const activeCards = new Set();
+    const ownedHiddenNativeNodes = new Set();
+    for (const { domTurnKey, turn, respEl } of matched) {
+      const rendered = renderTurnProgressCard(domTurnKey, turn, respEl, force);
+      if (rendered?.card) activeCards.add(rendered.card);
+      for (const n of rendered?.hiddenNativeNodes ?? []) ownedHiddenNativeNodes.add(n);
+    }
+    clearInlineProgressCards(activeCards);
+    restoreUnownedNativeSteps(ownedHiddenNativeNodes);
+  }
+
   function renderAll() {
     syncAnchors();
     renderTop();
     renderBottom();
+    syncInlineProgressCard();
   }
 
   function scanWebConsent() {
@@ -11923,10 +13621,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       do {
         chatPath = location.pathname || "/";
         projectWriteVersion = state.sessionProjectWriteVersion;
-        dash = await transport.getDashboard(isHomeUrlPath(chatPath) ? undefined : chatPath);
+        dash = await transport.getDashboard(desktop || isHomeUrlPath(chatPath) ? undefined : chatPath);
         if (destroyed || seq !== refreshSeq) return;
       } while (chatPath !== (location.pathname || "/") || projectWriteVersion !== state.sessionProjectWriteVersion);
       state.dashboard = dash;
+      if (toolbarOnly && dash.service?.state === "ready" && dash.connections?.length) readDesktopConnector();
       // 等待审批、活动列表时工具栏可能已可点击；先同步连接，避免激活途中从空 ID 切到默认连接。
       syncPolicySelection(resetDraft);
       if (dash.driveRootsLocked || dash.driveRootsAllowed) {
@@ -11953,22 +13652,60 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         Array.isArray(dash?.activeCalls);
       const needApprovals =
         !silent ||
+        transport.reviewOnly ||
         (dash?.pendingCount ?? 0) > 0 ||
         state.approvals.some((a) => a.status === "pending" || a.status === "running");
-      const needActivity = !silent || state.drawerTab === "records" || !hasDashSummary;
+      const hasLiveTurn = Boolean(
+        !toolbarOnly &&
+          (turnProgressTracker.activeTurn ||
+            isGeminiGenerating(document) ||
+            (Array.isArray(dash?.activeCalls) && dash.activeCalls.length > 0))
+      );
+      const needActivity =
+        !transport.reviewOnly &&
+        (!silent || state.drawerTab === "records" || !hasDashSummary || hasLiveTurn);
 
       const [appRes, actRes] = await Promise.all([
-        needApprovals ? transport.listApprovals().catch(() => ({ items: [] })) : Promise.resolve(null),
+        needApprovals ? transport.listApprovals().catch(() => null) : Promise.resolve(null),
         needActivity ? transport.listActivity(null).catch(() => ({ items: [], nextCursor: null })) : Promise.resolve(null),
       ]);
       if (destroyed || seq !== refreshSeq) return;
-      const prevPending = activeApprovals().length;
-      if (appRes) {
+      if (transport.reviewOnly && !Array.isArray(appRes?.items)) {
+        state.transportError = tr("overlay.errOpFailed");
+      }
+      const previous = activeApprovals();
+      const pendingIds = new Set(previous.filter(a => a.status === "pending").map(a => a.id));
+      if (transport.reviewOnly && Array.isArray(appRes?.items)) {
+        // The backend returns newest first. Keep the current page stable and append arrivals.
+        const currentId = previous[state.approvalIndex]?.id;
+        const incoming = new Map(appRes.items.filter(a => a.status === "pending").map(a => [a.id, a]));
+        const retained = previous.map(a => incoming.get(a.id)).filter(Boolean);
+        const arrivals = [...incoming.values()].filter(a => !pendingIds.has(a.id)).reverse();
+        state.approvals = retained.concat(arrivals);
+        const selected = state.approvals.findIndex(a => a.id === currentId);
+        if (selected >= 0) state.approvalIndex = selected;
+      } else if (appRes) {
         state.approvals = appRes.items ?? [];
-      } else if ((dash?.pendingCount ?? 0) === 0) {
+      } else if (!needApprovals && (dash?.pendingCount ?? 0) === 0) {
         state.approvals = [];
       }
-      if (activeApprovals().length > prevPending) state.cardMinimized = false;
+      const active = activeApprovals();
+      if (active.length > previous.length || active.some(a => a.status === "pending" && !pendingIds.has(a.id))) {
+        state.cardMinimized = false;
+      }
+      if (state.lastDecisionId && appRes) {
+        const next = active.findIndex(a => a.status === "pending");
+        if (next !== -1) state.approvalIndex = next;
+        else if (active.some(a => a.id === state.lastDecisionId)) state.cardMinimized = true;
+        state.lastDecisionId = null;
+      }
+      // The list is read after the dashboard. Its pending rows take precedence
+      // over an older count, even if the notification was resolved before opening.
+      if (transport.reviewOnly && Array.isArray(appRes?.items) && !active.length &&
+          dash.service?.state === "ready" && !state.reviewClosing) {
+        state.reviewClosing = true;
+        transport.closeDrawer();
+      }
 
       if (hasDashSummary) {
         const lt = isCurrentSessionItem(dash?.lastToolCall) ? dash?.lastToolCall : null;
@@ -12048,7 +13785,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         const curSessForSig = currentChatSession(state.dashboard);
         const caps = state.dashboard?.capabilities ?? {};
         const nextSig = JSON.stringify({
-          path: location.pathname || "/",
+          path: currentChatPath(),
           lang: getLang(),
           err: state.transportError,
           st: state.dashboard?.service?.state,
@@ -12061,6 +13798,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             ? [
                 curSessForSig.cid,
                 curSessForSig.path,
+                curSessForSig.name,
                 curSessForSig.mode,
                 curSessForSig.project ?? null,
                 curSessForSig.revision ?? 0,
@@ -12079,13 +13817,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             ownerNoteScopes: Boolean(caps.ownerNoteScopes),
           },
           rev: state.policyRevision,
-          conns: state.dashboard?.connections?.length ?? 0,
+          conns: (state.dashboard?.connections ?? []).map(c => [c.id, c.label]),
           activeCalls: (state.dashboard?.activeCalls ?? []).map((c) => [c?.id || c?.action || c?.tool, c?.sessionPath]),
           lastTool: state.dashboard?.lastToolCall
             ? [state.dashboard.lastToolCall.id, state.dashboard.lastToolCall.status, state.dashboard.lastToolCall.sessionPath]
             : null,
-          apps: state.approvals.map((a) => `${a.id}:${a.status}`),
+          apps: state.approvals.map((a) => [a.id, a.status, a.source]),
           notes: (state.dashboard?.ownerNotes ?? []).map((n) => [n.id, n.status, n.from]),
+          progress: (state.dashboard?.progressUpdates ?? []).slice(0, 6).map((p) => [p.id, p.stage, p.needAttention]),
           acts: state.activities.slice(0, 8).map((a) => `${a.id}:${a.status}`),
         });
         if (!silent || nextSig !== lastSilentSig) {
@@ -12106,6 +13845,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         }
         scanRevealablePaths();
         scanFileCardBlocks();
+        syncInlineProgressCard();
         updateBackgroundCompletionTracker();
         if (queuedRefresh) {
           const next = queuedRefresh;
@@ -12120,14 +13860,63 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  function readComposerEditorText(editor) {
+    if (!editor) return "";
+    const tag = String(editor.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "INPUT") {
+      return String(editor.value ?? "").trim();
+    }
+    return String(editor.innerText ?? editor.textContent ?? "").trim();
+  }
+
+  function clearComposerEditorText(editor) {
+    if (!editor) return;
+    const tag = String(editor.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "INPUT") {
+      editor.value = "";
+    } else if (typeof editor.replaceChildren === "function") {
+      editor.replaceChildren();
+    } else {
+      editor.textContent = "";
+    }
+    try {
+      const ev = typeof InputEvent === "function"
+        ? new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward", data: null })
+        : typeof Event === "function"
+          ? new Event("input", { bubbles: true })
+          : { type: "input" };
+      editor.dispatchEvent?.(ev);
+    } catch {}
+  }
+
   const onKeyDown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       const path = event.composedPath?.() ?? [event.target];
       const inOverlay = path.some((n) => n === topHost || n === bottomHost);
-      if (!inOverlay) {
+      const editor = !inOverlay ? findComposerEditor(document, cachedFound?.pill) : null;
+      const inComposer = Boolean(editor && (path.includes(editor) || editor.contains?.(event.target)));
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        if (inComposer && !desktop && !toolbarOnly && !transport.reviewOnly && typeof transport.enqueueNote === "function") {
+          const quickText = readComposerEditorText(editor);
+          if (quickText) {
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            event.stopImmediatePropagation?.();
+            submitEnqueueNote(quickText).then((sent) => {
+              if (sent && !destroyed) clearComposerEditorText(editor);
+            });
+            return;
+          }
+        }
+        return;
+      }
+      if (!inOverlay && !event.altKey) {
         commitPendingDraftActivation();
-        if (state.completionNotificationsEnabled && path.includes(findComposerEditor(document, cachedFound?.pill))) {
-          markBgTurnPendingStart();
+        if (inComposer) {
+          turnProgressTracker.markPendingSend();
+          if (state.completionNotificationsEnabled) {
+            markBgTurnPendingStart();
+          }
         }
       }
       // 发送首条消息启动会话时，跟随输入框下滑动画贴身过渡
@@ -12166,10 +13955,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
     }
   };
-  document.addEventListener("keydown", onKeyDown);
+  document.addEventListener("keydown", onKeyDown, true);
 
-  const onResize = () => scheduleTrack(200, true);
-  const onPopState = () => scheduleTrack(640, true);
+  const onResize = () => {
+    realignAllInlineProgressCards();
+    if (!desktop) return scheduleTrack(200, true);
+    if (toolbarOnly) syncAnchors(false);
+  };
+  const onPopState = () => {
+    scheduleTrack(640, true);
+    syncInlineProgressCard();
+  };
   const onPageShow = () => scheduleTrack(640, true);
   const onPageHide = () => {
     const rect = shuttleState.active
@@ -12193,12 +13989,21 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const btnHint = `${clickedBtn.getAttribute?.("aria-label") || ""} ${clickedBtn.textContent || ""}`.toLowerCase();
       if (btnHint.includes("send") || btnHint.includes("发送") || clickedBtn.className?.includes?.("send")) {
         if (state.connectorDraftActive) commitPendingDraftActivation();
+        turnProgressTracker.markPendingSend();
         markBgTurnPendingStart();
       }
     }
     // 提前刷新停泊坐标接力（防止点击 <a> 发起新对话触发跨文档重载时丢掉起飞位置）
     onPageHide();
-    if (state.allowMenuItemId || state.projectMenuOpen) {
+    if (event.isTrusted && !state.workspaceAddForm?.picking) {
+      const approval = activeApprovals().length && !state.cardMinimized;
+      const consent = state.detectedConsentCards.length && !state.webCardMinimized;
+      state.allowMenuItemId = null;
+      if (approval) state.cardMinimized = true;
+      if (consent) state.webCardMinimized = true;
+      if (state.drawerTab || state.connectorPicker) closeDrawerWithSmoothIsland();
+      else if (approval || consent) renderAll();
+    } else if (state.allowMenuItemId || state.projectMenuOpen) {
       state.allowMenuItemId = null;
       state.projectMenuOpen = false;
       renderTop();
@@ -12218,12 +14023,16 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("beforeunload", onPageHide);
   document.addEventListener("transitionend", onTransitionEnd, true);
-  document.addEventListener("click", onPageClick, true);
+  if (!desktop) document.addEventListener("click", onPageClick, true);
 
   let pendingVisibleRescan = false;
   let mutateTimer = null;
 
   const onVisibilityChange = () => {
+    if (desktop) {
+      if (!document.hidden && !destroyed) refreshAll(false, true);
+      return;
+    }
     if (destroyed) return;
     if (document.hidden) {
       if (trackRaf) {
@@ -12251,10 +14060,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
 
-  routeWatchTimer = setInterval(() => {
+  if (!desktop) routeWatchTimer = setInterval(() => {
     if (destroyed || document.hidden) return;
     if ((location.pathname || "/") !== lastPathname) {
       scheduleTrack(620, true);
+      syncInlineProgressCard();
     }
   }, 220);
 
@@ -12278,7 +14088,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           t.hasAttribute("data-gb-path-reveal") ||
           t.hasAttribute("data-gb-path-toast") ||
           t.hasAttribute("data-gb-file-cards") ||
-          t.hasAttribute("data-gb-file-card"))
+          t.hasAttribute("data-gb-file-card") ||
+          t.hasAttribute("data-gb-inline-progress") ||
+          Boolean(t.closest?.('[data-gb-inline-progress="1"]')))
       ) {
         continue;
       }
@@ -12292,7 +14104,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             (!n.hasAttribute("data-gb-path-reveal") &&
               !n.hasAttribute("data-gb-path-toast") &&
               !n.hasAttribute("data-gb-file-cards") &&
-              !n.hasAttribute("data-gb-file-card"))
+              !n.hasAttribute("data-gb-file-card") &&
+              !n.hasAttribute("data-gb-inline-progress"))
           ) {
             allBridgeNodes = false;
             break;
@@ -12354,7 +14167,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       syncConnectorActiveState(true);
     }, 260);
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  if (!desktop) observer.observe(document.body, { childList: true, subtree: true });
 
   countdownTimer = setInterval(() => {
     if (destroyed || document.hidden) return;
@@ -12362,9 +14175,16 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const exp = node.getAttribute("data-expires-at");
       if (exp) node.textContent = formatRemaining(exp);
     }
+    tickLiveInlineProgressElapsed();
   }, 1000);
 
-  if (transport.mode === "extension") {
+  if (desktop) {
+    liveTimer = setInterval(() => {
+      if (!document.hidden && !state.loading && !state.decidingIds.size && state.policySaveState !== "saving") {
+        refreshAll(false, true);
+      }
+    }, 1200);
+  } else if (transport.mode === "extension") {
     const scheduleLivePoll = () => {
       if (destroyed || isExtensionContextInvalidated(state.transportError)) return;
       const busy =
@@ -12386,9 +14206,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   renderBottom();
   syncAnchors();
-  scheduleTrack(600);
+  if (!desktop) scheduleTrack(600);
   refreshAll(true, false);
-  scanWebConsent();
+  if (!desktop) scanWebConsent();
   if (typeof transport.checkUpdate === "function" || transport.mode === "extension") {
     const initialDelay = typeof transport.checkUpdate === "function" && transport.mode !== "extension" ? 0 : 2400;
     updateCheckTimer = setTimeout(() => {
@@ -12397,16 +14217,19 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function destroyOverlay() {
+    if (boundsFrame) cancelAnimationFrame(boundsFrame);
+    toolbarFlight?.cancel();
     if (destroyed) return;
     destroyed = true;
     document.removeEventListener?.("gemini-bridge:overlay-replace", onOverlayReplace);
     unsubLangChange?.();
     unsubSkipStorage?.();
+    unsubReplaceNativeSteps?.();
     unsubCompletionStorage?.();
     unsubConnectorStorage?.();
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
     bottomRoot.removeEventListener("mouseleave", onIslandMouseLeave);
-    document.removeEventListener("keydown", onKeyDown);
+    document.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("resize", onResize);
     window.removeEventListener?.("focus", onFocusChange);
     window.removeEventListener?.("blur", onFocusChange);
@@ -12430,6 +14253,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     for (const cardsEl of document.querySelectorAll('[data-gb-file-cards="1"]')) {
       cardsEl.remove();
     }
+    turnProgressTracker.destroy();
+    clearInlineProgressCards();
     for (const hiddenEl of document.querySelectorAll("[data-gb-file-cards-hidden]")) {
       hiddenEl.removeAttribute("data-gb-file-cards-hidden");
     }
@@ -12441,7 +14266,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     clearTimeout(mutateTimer);
     clearInterval(pollTimer);
     clearInterval(routeWatchTimer);
-    clearTimeout(liveTimer);
+    if (desktop) clearInterval(liveTimer);
+    else clearTimeout(liveTimer);
     clearTimeout(recentCallTimer);
     clearTimeout(recentCallFadeTimer);
     clearTimeout(glowFadeTimer);
@@ -12470,7 +14296,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   return {
     refresh: (reset = false) => refreshAll(reset, false),
     setTheme,
-    openDrawer: (tab) => {
+    setToolbarLayout,
+    openDrawer: (tab, approvalId = null) => {
+      state.confirmDesktopAuth = null;
+      if (desktop) {
+        state.cardMinimized = false;
+        state.reviewClosing = false;
+        state.noticeApprovalId = approvalId;
+        if (approvalId) refreshAll(false, true);
+      }
       state.drawerTab = tab;
       state.moreSettingsOpen = false;
       state.riskConfirm = null;

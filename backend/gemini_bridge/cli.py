@@ -29,9 +29,6 @@ NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 TUNNEL_URL = re.compile(
     rb"https://(?!api\.trycloudflare\.com\b)[a-z0-9-]+\.trycloudflare\.com(?![/:a-zA-Z0-9._-])"
 )
-LHR_TUNNEL_URL = re.compile(
-    rb"https://(?!admin\.)[a-z0-9-]+(?:\.app)?\.lhr\.life(?![/:a-zA-Z0-9._-])"
-)
 
 
 def config(directory):
@@ -122,6 +119,11 @@ def _find_cloudflared():
             Path(sys.executable).resolve().parents[1] / "bin" / "cloudflared.exe",
             Path(os.environ.get("LOCALAPPDATA", "")) / "GeminiBridge" / "install" / "bin" / "cloudflared.exe",
         ]
+        # GUI launchers can inherit PATH from before the Windows installer ran.
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+            folder = os.environ.get(key)
+            if folder:
+                candidates.append(Path(folder) / "cloudflared" / "cloudflared.exe")
         for candidate in candidates:
             if candidate.is_file():
                 return str(candidate)
@@ -137,34 +139,11 @@ def _find_cloudflared():
     return None
 
 
-def _find_ssh():
-    found = shutil.which("ssh")
-    if found:
-        return found
-    if os.name == "nt":
-        candidates = [
-            Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe",
-            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "OpenSSH" / "ssh.exe",
-        ]
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
-    return None
-
-
-def _resolve_tunnel_provider(explicit=None):
-    raw = (explicit or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER") or "auto").strip().casefold()
-    aliases = {
-        "auto": "auto",
-        "cloudflare": "cloudflare",
-        "cf": "cloudflare",
-        "localhost.run": "localhost.run",
-        "lhr": "localhost.run",
-        "ssh": "localhost.run",
-    }
-    if raw not in aliases:
-        raise ValueError(f"Unsupported tunnel provider: {raw!r} (expected auto, cloudflare, or localhost.run)")
-    return aliases[raw]
+def _check_tunnel_provider(explicit=None):
+    # Keep existing Cloudflare launch scripts working, including --tunnel-provider auto.
+    value = explicit or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER") or "auto"
+    if value.strip().casefold() not in ("auto", "cloudflare", "cf"):
+        raise ValueError("Only Cloudflare supports Quick Tunnel. Select cloudflare or tailscale as the provider.")
 
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -256,57 +235,6 @@ def _win32_kernel32():
     return dll
 
 
-@functools.lru_cache(maxsize=1)
-def _win32_ntdll():
-    import ctypes
-    from ctypes import wintypes
-
-    dll = ctypes.WinDLL("ntdll", use_last_error=True)
-    dll.NtQueryInformationProcess.argtypes = (
-        wintypes.HANDLE,
-        wintypes.ULONG,
-        ctypes.c_void_p,
-        wintypes.ULONG,
-        ctypes.POINTER(wintypes.ULONG),
-    )
-    dll.NtQueryInformationProcess.restype = ctypes.c_long
-    return dll
-
-
-def _win32_process_cmdline_from_handle(handle):
-    import ctypes
-    from ctypes import wintypes
-
-    class _UnicodeString(ctypes.Structure):
-        _fields_ = [
-            ("Length", wintypes.USHORT),
-            ("MaximumLength", wintypes.USHORT),
-            ("Buffer", ctypes.c_void_p),
-        ]
-
-    PROCESS_COMMAND_LINE_INFORMATION = 60
-    ntdll = _win32_ntdll()
-    needed = wintypes.ULONG(0)
-    ntdll.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(needed))
-    size = max(int(needed.value), 512)
-    for _ in range(2):
-        buf = ctypes.create_string_buffer(size)
-        needed = wintypes.ULONG(0)
-        status = ntdll.NtQueryInformationProcess(
-            handle, PROCESS_COMMAND_LINE_INFORMATION, buf, size, ctypes.byref(needed)
-        )
-        if status == 0:
-            us = _UnicodeString.from_buffer(buf)
-            if not us.Buffer or not us.Length:
-                return ""
-            return ctypes.wstring_at(us.Buffer, us.Length // 2)
-        if needed.value > size:
-            size = int(needed.value) + 64
-            continue
-        return None
-    return None
-
-
 def _win32_process_start_token_from_handle(handle):
     import ctypes
     from ctypes import wintypes
@@ -360,45 +288,12 @@ def _process_start_token(pid):
         return None
 
 
-def _process_cmdline(pid):
-    if not isinstance(pid, int) or pid <= 0:
-        return None
-    if os.name == "nt":
-        try:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            kernel32 = _win32_kernel32()
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-            if not handle:
-                return None
-            try:
-                return _win32_process_cmdline_from_handle(handle)
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return None
-    if sys.platform.startswith("linux"):
-        try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            if not raw:
-                return ""
-            return " ".join(part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part)
-        except OSError:
-            return None
-    try:
-        out = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=2)
-        if out.returncode != 0:
-            return None
-        return out.stdout.strip()
-    except Exception:
-        return None
-
-
 def _is_managed_tunnel_pid(pid, expected_process="cloudflared", *, expected_started_at=None):
-    """校验指定 PID 仍存活且确为预期的托管隧道进程（cloudflared 或 ssh），防止 PID 复用误杀无关进程。"""
+    """校验指定 PID 仍存活且确为预期的托管隧道进程（cloudflared），防止 PID 复用误杀无关进程。"""
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return False
     expected = (expected_process or "cloudflared").strip().casefold()
-    if expected not in ("cloudflared", "ssh"):
+    if expected != "cloudflared":
         return False
     if os.name == "nt":
         try:
@@ -420,10 +315,6 @@ def _is_managed_tunnel_pid(pid, expected_process="cloudflared", *, expected_star
                 if expected_started_at is not None:
                     actual_started = _win32_process_start_token_from_handle(handle)
                     if not actual_started or actual_started != str(expected_started_at):
-                        return False
-                if expected == "ssh":
-                    cmdline = _win32_process_cmdline_from_handle(handle)
-                    if not cmdline or "localhost.run" not in cmdline.casefold():
                         return False
                 return True
             finally:
@@ -454,10 +345,6 @@ def _is_managed_tunnel_pid(pid, expected_process="cloudflared", *, expected_star
     if expected_started_at is not None:
         actual_started = _process_start_token(pid)
         if not actual_started or actual_started != str(expected_started_at):
-            return False
-    if expected == "ssh":
-        cmdline = _process_cmdline(pid)
-        if not cmdline or "localhost.run" not in cmdline.casefold():
             return False
     return True
 
@@ -540,14 +427,14 @@ def _cleanup_stale_managed_tunnel(directory):
     return cleaned
 
 
-def _record_managed_tunnel(directory, proc, kind, *, process_name="cloudflared"):
+def _record_managed_tunnel(directory, proc, kind):
     meta_path = _tunnel_meta_path(directory)
     pid = getattr(proc, "pid", None)
     if meta_path is None or not isinstance(pid, int) or pid <= 0:
         return
     try:
         if meta_path.parent.is_dir():
-            payload = {"pid": pid, "kind": kind, "process": process_name, "createdAt": int(time.time())}
+            payload = {"pid": pid, "kind": kind, "process": "cloudflared", "createdAt": int(time.time())}
             start_token = _process_start_token(pid)
             if start_token:
                 payload["processStartToken"] = start_token
@@ -644,72 +531,29 @@ def stop_tunnel_process(proc):
         _clear_managed_tunnel(proc)
 
 
-def start_ssh_tunnel_process(port, *, stop_event=None, directory=None):
-    """静默启动免注册 localhost.run SSH HTTPS 隧道，返回 (origin_url, proc)。"""
-    executable = _find_ssh()
-    if executable is None:
-        raise ValueError(t("desktop.missing_ssh", directory=directory))
-    _cleanup_stale_managed_tunnel(directory)
-    proc = subprocess.Popen(
-        [
-            executable,
-            "-T",
-            "-o", "BatchMode=yes",
-            "-o", "PubkeyAuthentication=no",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=15",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3",
-            "-o", "ExitOnForwardFailure=yes",
-            "-R", f"80:127.0.0.1:{port}",
-            "nokey@localhost.run",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        creationflags=_NO_WINDOW,
-    )
-    _attach_windows_kill_on_close_job(proc)
-    _record_managed_tunnel(directory, proc, "localhost.run", process_name="ssh")
-    try:
-        result = queue.Queue(maxsize=1)
-
-        def drain():
-            tail = b""
-            reported = False
-            while chunk := proc.stdout.read1(4096):
-                if not reported:
-                    tail = (tail + chunk)[-16384:]
-                    match = LHR_TUNNEL_URL.search(tail)
-                    if match:
-                        result.put((match.group().decode(), None))
-                        reported = True
-            if not reported:
-                result.put((None, tail[-500:].decode(errors="replace")))
-
-        threading.Thread(target=drain, daemon=True).start()
-        deadline = time.monotonic() + 30
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError(t("desktop.ssh_tunnel_cancelled", directory=directory))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError(t("desktop.ssh_tunnel_timeout", directory=directory))
-            try:
-                url, error = result.get(timeout=min(remaining, 0.1) if stop_event is not None else remaining)
-                break
-            except queue.Empty:
-                continue
-        if error is not None:
-            raise ValueError(t("desktop.ssh_tunnel_no_url", directory=directory, detail=error.strip()))
-        return url, proc
-    except BaseException:
-        stop_tunnel_process(proc)
-        raise
+class QuickTunnelUnavailable(ValueError):
+    """Transient Cloudflare provisioning error, safe to retry after a delay."""
 
 
-def _start_cloudflare_quick_tunnel_process(port, *, stop_event=None, directory=None):
-    """静默启动 Cloudflare Quick Tunnel，返回 (origin_url, proc)。"""
+class QuickTunnelLimited(QuickTunnelUnavailable):
+    def __init__(self, message, output):
+        super().__init__(message)
+        self.retry_after = 0
+        # cloudflared does not always include response headers in its logs.
+        match = re.search(r'(?i)\bretry-after["\s:=]+(\d{1,10}\b|\w{3}, [^\r\n]{20} GMT)', output)
+        if match:
+            value = match[1]
+            if value.isdigit():
+                self.retry_after = int(value)
+            else:
+                from email.utils import parsedate_to_datetime
+                with contextlib.suppress(ValueError, OverflowError, OSError):
+                    self.retry_after = max(0, parsedate_to_datetime(value).timestamp() - time.time())
+
+
+def start_quick_tunnel_process(port, *, stop_event=None, directory=None, provider=None):
+    """Start a Cloudflare Quick Tunnel without switching providers on failure."""
+    _check_tunnel_provider(provider)
     executable = _find_cloudflared()
     if executable is None:
         raise ValueError(t("desktop.missing_cloudflared", directory=directory))
@@ -738,7 +582,7 @@ def _start_cloudflare_quick_tunnel_process(port, *, stop_event=None, directory=N
                         result.put((match.group().decode(), None))
                         reported = True
             if not reported:
-                result.put((None, tail[-500:].decode(errors="replace")))
+                result.put((None, tail.decode(errors="replace")))
 
         threading.Thread(target=drain, daemon=True).start()
         deadline = time.monotonic() + 45
@@ -747,7 +591,7 @@ def _start_cloudflare_quick_tunnel_process(port, *, stop_event=None, directory=N
                 raise InterruptedError(t("desktop.quick_tunnel_cancelled", directory=directory))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ValueError(t("desktop.quick_tunnel_timeout", directory=directory))
+                raise QuickTunnelUnavailable(t("desktop.quick_tunnel_timeout", directory=directory))
             try:
                 url, error = result.get(timeout=min(remaining, 0.1) if stop_event is not None else remaining)
                 break
@@ -755,34 +599,12 @@ def _start_cloudflare_quick_tunnel_process(port, *, stop_event=None, directory=N
                 continue
         if error is not None:
             if "429" in error or "Too Many Requests" in error:
-                raise ValueError(t("desktop.quick_tunnel_rate_limit", directory=directory))
-            raise ValueError(t("desktop.quick_tunnel_no_url", directory=directory, detail=error.strip()))
+                raise QuickTunnelLimited(t("desktop.quick_tunnel_rate_limit", directory=directory), error)
+            raise QuickTunnelUnavailable(t("desktop.quick_tunnel_no_url", directory=directory, detail=error[-500:].strip()))
         return url, proc
     except BaseException:
         stop_tunnel_process(proc)
         raise
-
-
-def start_quick_tunnel_process(port, *, stop_event=None, directory=None, provider=None):
-    """静默启动临时 HTTPS 隧道（默认先试 Cloudflare，遇 429/EOF/缺失时自动降级到 localhost.run）。"""
-    selected = _resolve_tunnel_provider(provider)
-    if selected == "localhost.run":
-        return start_ssh_tunnel_process(port, stop_event=stop_event, directory=directory)
-    if selected == "cloudflare":
-        return _start_cloudflare_quick_tunnel_process(port, stop_event=stop_event, directory=directory)
-    try:
-        return _start_cloudflare_quick_tunnel_process(port, stop_event=stop_event, directory=directory)
-    except (ValueError, OSError) as cf_exc:
-        if stop_event is not None and stop_event.is_set():
-            raise
-        if _find_ssh() is None:
-            raise
-        notice = t("desktop.quick_tunnel_fallback_lhr", directory=directory, reason=str(cf_exc))
-        print(f"gemini-bridge: {notice}", file=sys.stderr, flush=True)
-        try:
-            return start_ssh_tunnel_process(port, stop_event=stop_event, directory=directory)
-        except (ValueError, OSError) as ssh_exc:
-            raise ValueError(f"{cf_exc} | localhost.run fallback failed: {ssh_exc}") from ssh_exc
 
 
 def start_named_tunnel_process(token, origin, port, *, directory=None):
@@ -878,7 +700,7 @@ def _resolve_tunnel_context(mode, args, port, *, directory=None):
     return contextlib.nullcontext((validate_origin(origin_arg, port), None))
 
 
-def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_tunnel=None):
+def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_tunnel=None, origin_provider=None):
     from .owner_auth import ensure_secret_url_token
     from .service import server
 
@@ -922,6 +744,8 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                     break
                 time.sleep(0.2)
         listener.listen(128)
+        if origin_provider:
+            external_tunnel = (origin_provider(port), None)
         tunnel = (
             contextlib.nullcontext(external_tunnel)
             if external_tunnel is not None
@@ -931,19 +755,25 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             nonce = secrets.token_urlsafe(24)
             secret_token = ensure_secret_url_token(directory) if auth_mode == "secret-url" else None
             mcp_path = f"/mcp/{secret_token}" if secret_token else "/mcp"
+            runtime = directory / "runtime.json"
+
+            def publish(url):
+                write_json(runtime, {
+                    "port": port, "origin": url, "nonce": nonce,
+                    "authMode": auth_mode, "mcpPath": mcp_path,
+                })
+                if on_ready is not None:
+                    on_ready(url, service, mcp_path, auth_mode)
+
+            managed = {"on_origin": publish} if origin_provider else {}
             service = server(
                 directory, port, origin, power=args.enable_power,
                 plugins=[] if args.no_plugins else args.plugin, nonce=nonce,
                 auth_mode=auth_mode, secret_token=secret_token,
-                approval_wait=getattr(args, "approval_wait", None),
+                approval_wait=getattr(args, "approval_wait", None), **managed,
             )
-            runtime = directory / "runtime.json"
-            write_json(runtime, {
-                "port": port, "origin": origin, "nonce": nonce,
-                "authMode": auth_mode, "mcpPath": mcp_path,
-            })
-            if on_ready is not None:
-                on_ready(origin, service, mcp_path, auth_mode)
+            if not origin_provider:
+                publish(origin)
             run_finished = threading.Event()
             if cloudflared:
                 def watch():
@@ -956,15 +786,20 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                 threading.Thread(target=watch, daemon=True).start()
             if stop_event is not None:
                 def watch_stop():
-                    stop_event.wait()
+                    while not stop_event.wait(0.25):
+                        if run_finished.is_set():
+                            return
                     service.should_exit = True
                     if not run_finished.wait(timeout=2.0):
                         service.force_exit = True
 
                 threading.Thread(target=watch_stop, daemon=True).start()
             try:
-                print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
+                if not origin_provider:
+                    print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
                 service.run(sockets=[listener])
+                if origin_provider and not stop_event.is_set():
+                    raise RuntimeError("Local MCP server stopped unexpectedly")
             finally:
                 run_finished.set()
                 runtime.unlink(missing_ok=True)
@@ -990,7 +825,7 @@ def run_app(directory, args):
         "plugins": list(args.plugin or []),
         "enablePower": bool(args.enable_power),
         "approvalWait": args.approval_wait,
-        "tunnelProvider": args.tunnel_provider,
+        "tunnelProvider": args.tunnel_provider or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER") or saved["tunnelProvider"],
     }
     controller = ServiceController(directory, initial_config)
     if not args.no_autostart:
@@ -1054,12 +889,12 @@ def main(argv=None):
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
-    desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
-    desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+    desktop.add_argument("--no-tray", action="store_true", help="Open the console directly without background controls")
+    desktop.add_argument("--start-hidden", action="store_true", help="Start in the background (default on Windows)")
     for name in ("serve", "tunnel", "app"):
         help_text = {
             "serve": "Serve MCP locally",
-            "tunnel": "Serve MCP with Cloudflare HTTPS tunnel (temporary or named)",
+            "tunnel": "Serve MCP with Cloudflare or Tailscale Funnel",
             "app": "Start MCP service, HTTPS tunnel, and standalone desktop companion together",
         }[name]
         serve = commands.add_parser(name, help=help_text)
@@ -1085,17 +920,17 @@ def main(argv=None):
             serve.add_argument("--tunnel-token", help="Cloudflare Named Tunnel token for a fixed HTTPS domain")
             serve.add_argument(
                 "--tunnel-provider",
-                choices=("auto", "cloudflare", "localhost.run"),
+                choices=("auto", "cloudflare", "tailscale"),
                 default=None,
-                help="Temporary tunnel provider: auto (Cloudflare with localhost.run SSH fallback), cloudflare, or localhost.run",
+                help="Use Cloudflare (default) or Tailscale Funnel (requires user login)",
             )
         if name == "app":
             serve.add_argument("--mode", choices=("tunnel", "serve"), default=None,
-                               help="Run with Cloudflare tunnel or local/reverse-proxy serve mode (defaults to saved preference)")
+                               help="Run with a tunnel or local/reverse-proxy serve mode (defaults to saved preference)")
             serve.add_argument("--no-autostart", action="store_true",
                                help="Open the desktop companion without auto-starting the MCP service")
-            serve.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
-            serve.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+            serve.add_argument("--no-tray", action="store_true", help="Open the console directly without background controls")
+            serve.add_argument("--start-hidden", action="store_true", help="Start in the background (default on Windows)")
     argv = list(sys.argv[1:] if argv is None else argv)
     # Older installations issued 32-character base64url codes, including leading hyphens.
     if len(argv) == 2 and argv[0] == "approve" and re.fullmatch(r"-[A-Za-z0-9_-]{31}", argv[1]):
@@ -1147,7 +982,22 @@ def main(argv=None):
         elif args.command in ("serve", "tunnel"):
             prior = signal.signal(signal.SIGTERM, terminate)
             try:
-                run(directory, args)
+                if args.command == "tunnel":
+                    from .desktop_ui import ServiceController
+
+                    def announce(url, service, path, auth):
+                        if url:
+                            print(f"MCP endpoint: {url}{path}", flush=True)
+                        else:
+                            print("Local MCP running. Waiting for public tunnel.", flush=True)
+
+                    controller = ServiceController(directory)
+                    try:
+                        controller.run_managed(args, announce, threading.Event(), console=True)
+                    finally:
+                        controller.stop()
+                else:
+                    run(directory, args)
             finally:
                 signal.signal(signal.SIGTERM, prior)
         else:
@@ -1156,7 +1006,7 @@ def main(argv=None):
                     init(directory)
                 else:
                     print(edit_projects(directory, args))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f"gemini-bridge: {exc}\n")
     except KeyboardInterrupt:
         parser.exit(130)

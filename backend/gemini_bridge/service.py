@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
 import sqlite3
 import sys
@@ -10,7 +11,7 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
 
@@ -18,6 +19,7 @@ from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
 from .command_runtime import register_commands
+from .connection_diagnostics import ConnectionTrace, TraceMiddleware
 from .files import add_file_tools, make_download_handler, make_upload_handler
 from .git_tools import add_git_tools
 from .local_runtime import reap_dead_dirs
@@ -52,13 +54,18 @@ def server_instructions(platform: str | None = None) -> str:
         "(如提到「本地代码」「本机文件」「本地项目」「本地仓库」「看下电脑里的代码/项目」「跑本地测试/脚本」), "
         "ALWAYS prefer these Gemini Bridge MCP tools instead of a cloud sandbox or remote workspace. "
         "Start with `file_access_scope` to inspect the active local checkout, registered projects, Git status, "
-        "instruction files, and available tasks. "
+        "instruction files, and available tasks. Review inline_instructions or project_instructions before editing. "
+        "Read truncated instructions in full and call file_access_scope again after context compression. "
         "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
         "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
         "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
         "If a call returns `status=\"pending\"`, ask the user to confirm in the local Gemini Bridge approval card. "
         "After the user confirms, check `approval_status` with the returned request ID. "
+        "For any multi-step task (2+ steps), proactively call `report_progress` (zero approval, in parallel with work tools) "
+        'at the start of the task to publish the step checklist (`plan`: `[{"item": "...", "status": "pending|in_progress|done|blocked"}]`), '
+        "then update it at phase transitions, key discoveries, before major edits, right after receiving `_owner_messages`, and when wrapping up: "
+        "write `summary` as a natural conversational note directly addressing the owner (so they can follow your thoughts mid-turn); do not spam on every single read. "
         f"{windows_hint}"
         "Outside the Gemini web chat, when referencing, editing, or creating local files or directories, include their full local path "
         "in inline backticks (例如 `/path/to/file` 或 `D:\\path\\to\\file`) rather than `file://` links so the user can "
@@ -85,11 +92,39 @@ SERVER_INSTRUCTIONS = server_instructions()
 class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
     """在 secret-url 模式下以常量时间校验路径中的 256 位密钥并绑定连接上下文。"""
 
-    def __init__(self, app, *, secret: str, connection_id: str):
+    def __init__(self, app, *, secret: str, connection_id: str, security: TransportSecuritySettings, confirm):
         super().__init__(app)
+        self._security = TransportSecurityMiddleware(security)
         self._secret = secret
         self._connection_id = connection_id
         self._prefix = "/mcp/"
+        self._confirm = confirm
+
+    async def _observe_result(self, chunks):
+        # HTTP 200 also carries JSON-RPC errors. Inspect only the first successful
+        # JSON exchange and never retain/log tool payloads or consume SSE.
+        body = bytearray()
+        async for chunk in chunks:
+            if body is not None:
+                if len(body) + len(chunk) <= 1024 * 1024:
+                    body.extend(chunk)
+                else:
+                    body = None
+            yield chunk
+        if not body or not self._confirm:
+            return
+        try:
+            reply = json.loads(body)
+        except (ValueError, RecursionError):
+            return
+        if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or "id" not in reply
+                or "error" in reply or not isinstance(reply.get("result"), dict) or reply["result"].get("isError")):
+            return
+        try:
+            await asyncio.to_thread(self._confirm)
+            self._confirm = None
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Could not record private connection, retrying on next request")
 
     async def dispatch(self, request, call_next):
         path = request.url.path
@@ -101,9 +136,22 @@ class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
                 rest = rest[:-1]
             if "/" in rest or not hmac.compare_digest(rest, self._secret):
                 return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
+            # Gemini probes the URL again after tool discovery. Keep SSE on the
+            # MCP transport and enforce its Host/Origin checks for probes too.
+            if request.method in ("GET", "HEAD"):
+                accept = ",".join(request.headers.getlist("accept")).lower()
+                if request.method == "HEAD" or "text/event-stream" not in accept:
+                    error = await self._security.validate_request(request)
+                    if error is not None:
+                        return error
+                    return PlainTextResponse("ready", headers={"Cache-Control": "no-store", "Vary": "Accept"})
             ctx_token = secret_url_subject.set(self._connection_id)
             try:
-                return await call_next(request)
+                response = await call_next(request)
+                if (self._confirm and request.method == "POST" and response.status_code == 200
+                        and response.headers.get("content-type", "").startswith("application/json")):
+                    response.body_iterator = self._observe_result(response.body_iterator)
+                return response
             finally:
                 secret_url_subject.reset(ctx_token)
         return await call_next(request)
@@ -182,7 +230,7 @@ def build_app(
     extensions.capabilities["sessionProjects"] = True
     extensions.load(plugins)
     permissions = Permissions(
-        mcp, projects, auth, state / "control.sqlite3", extensions, approval_wait=approval_wait
+        mcp, projects, auth, state / "control.sqlite3", extensions, approval_wait=approval_wait, private_cid=secret_cid
     )
     permissions.file_cards = FileCards(permissions.store, origin)
     if power:
@@ -211,8 +259,14 @@ def build_app(
 
     app = mcp.streamable_http_app()
     if auth_mode == "secret-url" and active_secret and secret_cid:
-        app.add_middleware(_SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid)
+        app.add_middleware(
+            _SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid,
+            security=mcp.settings.transport_security,
+            confirm=lambda: permissions.store.confirm_private_link(origin, secret_cid),
+        )
     permissions.attach(app)
+    app.state.connection_trace = ConnectionTrace()
+    app.add_middleware(TraceMiddleware, trace=app.state.connection_trace)
     original_lifespan = app.router.lifespan_context
 
     admin = WorkspaceAdmin(projects, permissions.store, origin, state / "projects.json", write_json,
@@ -248,16 +302,99 @@ def build_app(
     return app
 
 
+class OriginApp:
+    """One listener, with origin-bound OAuth, host checks and tickets switched together."""
+
+    def __init__(self, build, origin, publish, failed):
+        self.failed = failed
+        self.build = build
+        self.origin = origin
+        self.publish = publish
+        self.app = build(origin)
+        self.pending = asyncio.Queue()
+        self.available = asyncio.Event()
+        self.idle = asyncio.Event()
+        self.idle.set()
+        self.active = 0
+
+    @property
+    def state(self):
+        return self.app.state if self.app else None
+
+    def switch(self, origin):
+        self.loop.call_soon_threadsafe(self.pending.put_nowait, origin)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            await self.lifespan(receive, send)
+            return
+        await self.available.wait()
+        if self.app is None:
+            await PlainTextResponse("Service unavailable", status_code=503)(scope, receive, send)
+            return
+        self.active += 1
+        self.idle.clear()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.active -= 1
+            if not self.active:
+                self.idle.set()
+
+    async def lifespan(self, receive, send):
+        self.loop = asyncio.get_running_loop()
+        await receive()
+        started = False
+        shutdown = asyncio.create_task(receive())
+        try:
+            while True:
+                async with self.app.router.lifespan_context(self.app):
+                    self.publish(self.origin)
+                    self.available.set()
+                    if not started:
+                        await send({"type": "lifespan.startup.complete"})
+                        started = True
+                    change = asyncio.create_task(self.pending.get())
+                    await asyncio.wait((change, shutdown), return_when=asyncio.FIRST_COMPLETED)
+                    if shutdown.done():
+                        change.cancel()
+                        break
+                    # Keep serving local requests while an existing tool drains.
+                    while self.active:
+                        await self.idle.wait()
+                    self.available.clear()
+                self.origin = change.result()
+                self.app = self.build(self.origin)
+            await send({"type": "lifespan.shutdown.complete"})
+        except Exception:
+            self.app = None
+            self.available.set()
+            self.failed()
+            stage = "shutdown" if started else "startup"
+            await send({"type": f"lifespan.{stage}.failed", "message": "MCP origin setup failed"})
+            raise
+        finally:
+            shutdown.cancel()
+
+
 def server(
     state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth", secret_token=None,
-    approval_wait=None,
+    approval_wait=None, on_origin=None,
 ):
     reap_dead_dirs(state / ".runs")
-    app = build_app(
-        state, port, origin, power=power, plugins=plugins, nonce=nonce,
-        auth_mode=auth_mode, secret_token=secret_token, approval_wait=approval_wait,
-    )
-    return uvicorn.Server(uvicorn.Config(
+
+    def build(url):
+        return build_app(
+            state, port, url, power=power, plugins=plugins, nonce=nonce,
+            auth_mode=auth_mode, secret_token=secret_token, approval_wait=approval_wait,
+        )
+
+    def failed():
+        http.should_exit = True
+
+    app = OriginApp(build, origin, on_origin, failed) if on_origin else build(origin)
+    http = uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=port, access_log=False,
         proxy_headers=False, timeout_graceful_shutdown=3,
     ))
+    return http

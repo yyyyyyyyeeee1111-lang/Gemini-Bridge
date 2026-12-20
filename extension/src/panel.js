@@ -15,6 +15,7 @@ import {
   listActivity,
   listApprovals,
   openSkillFolder,
+  openTailscale,
   pickFolderAndAdd,
   removeWorkspace,
   restartDesktopService,
@@ -119,6 +120,7 @@ const state = {
     authMode: "oauth",
     origin: "",
     tunnelToken: "",
+    tunnelProvider: "cloudflare",
     port: "",
   },
   desktopServiceBusy: false,
@@ -867,6 +869,7 @@ function syncDesktopFormFromInfo(info, force = false) {
     authMode: info.prefs.authMode === "secret-url" ? "secret-url" : "oauth",
     origin: info.prefs.origin || "",
     tunnelToken: info.prefs.tunnelToken || "",
+    tunnelProvider: info.prefs.tunnelProvider === "tailscale" ? "tailscale" : "cloudflare",
     port: info.prefs.port ? String(info.prefs.port) : "",
   };
   state.desktopFormInitialized = true;
@@ -886,6 +889,7 @@ function readDesktopFormConfig() {
   const portNum = portText ? Number.parseInt(portText, 10) : null;
   return {
     mode: state.desktopForm.mode,
+    tunnelProvider: state.desktopForm.tunnelProvider,
     authMode: state.desktopForm.authMode,
     origin,
     tunnelToken,
@@ -914,6 +918,15 @@ function renderDesktopBar() {
     pinBtn.title = state.alwaysOnTop ? t("desktop.pinOnTitle") : t("desktop.pinOffTitle");
   }
   const info = state.desktopInfo;
+  const diagnostics = $("desktop-diagnostics");
+  if (diagnostics) {
+    diagnostics.hidden = !Array.isArray(info?.diagnostics);
+    const lines = info?.diagnostics || [];
+    const trace = $("desktop-trace");
+    const content = lines.join("\n") || t(info?.lifecycle === "running" ? "desktop.traceEmpty" : "desktop.serviceNotRunning");
+    if (trace.textContent !== content) trace.textContent = content;
+    $("desktop-copy-trace").disabled = !lines.length;
+  }
   const controlsEl = $("desktop-service-controls");
   const lifecycleEl = $("desktop-lifecycle-badge");
   const startBtn = $("desktop-service-start");
@@ -963,6 +976,20 @@ function renderDesktopBar() {
     modeTunnelBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "tunnel"));
     modeServeBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "serve"));
   }
+  const provider = $("desktop-provider");
+  if (provider) {
+    const tunnel = state.desktopForm.mode === "tunnel";
+    const funnel = tunnel && state.desktopForm.tunnelProvider === "tailscale";
+    provider.value = state.desktopForm.tunnelProvider;
+    provider.disabled = state.desktopServiceBusy;
+    $("desktop-provider-row").hidden = !tunnel;
+    $("desktop-tailscale-note").hidden = !funnel;
+    $("desktop-origin-input").hidden = funnel;
+    $("desktop-token-input").hidden = !tunnel || funnel;
+    const action = $("desktop-tailscale-open");
+    action.hidden = !funnel || !info?.tailscaleAction;
+    action.textContent = t(info?.tailscaleAction === "install" ? "desktop.funnelInstall" : "desktop.funnelAuthorize");
+  }
   if (compatCheck) {
     compatCheck.checked = state.desktopForm.authMode === "secret-url";
   }
@@ -982,7 +1009,8 @@ function renderDesktopBar() {
   const modeTag = info?.mode ? " · " + info.mode : "";
   const lifecycleKey = `desktop.lifecycle.${lifecycle}`;
   const lifecycleLabel = t(lifecycleKey) !== lifecycleKey ? t(lifecycleKey) : lifecycle;
-  const lifecycleText = lifecycleLabel + (isRunningOrStarting ? modeTag : "");
+  const lifecycleText = (lifecycle === "running" && typeof info?.connected === "boolean"
+    ? t(info.connected ? "desktop.connected" : "desktop.waiting") : lifecycleLabel) + (isRunningOrStarting ? modeTag : "");
   if (lifecycleEl) {
     lifecycleEl.dataset.state = lifecycle;
     lifecycleEl.textContent = lifecycleText;
@@ -1006,9 +1034,14 @@ function renderDesktopBar() {
     }
   }
 
-  const endpoint = info?.mcpEndpoint || (state.dashboard?.service?.origin ? state.dashboard.service.origin + (info?.mcpPath || "/mcp") : "");
+  const localOnly = info?.mode === "tunnel" && lifecycle === "running" && !info.mcpEndpoint;
+  const endpoint = localOnly ? "" : info?.mcpEndpoint || (state.dashboard?.service?.origin ? state.dashboard.service.origin + (info?.mcpPath || "/mcp") : "");
   if (endpointEl && copyBtn) {
-    if (endpoint && lifecycle === "running") {
+    if (localOnly) {
+      endpointEl.textContent = t("desktop.localOnly");
+      endpointEl.title = "";
+      copyBtn.disabled = true;
+    } else if (endpoint && lifecycle === "running") {
       endpointEl.textContent = endpoint;
       endpointEl.title = endpoint;
       copyBtn.disabled = false;
@@ -1067,6 +1100,73 @@ function renderDesktopBar() {
     skillBtn.hidden = !info?.skillDir;
   }
   if (stopBtn) renderDesktopStopButton(stopBtn, state.dashboard?.activeCalls ?? []);
+  if (bar.closest(".service-card")) renderConnectionOverview(info, lifecycle, lifecycleLabel);
+}
+
+function renderConnectionOverview(info, lifecycle, label) {
+  const settings = $("connection-settings");
+  const editing = settings.getAttribute("aria-expanded") === "true";
+  const overview = $("connection-overview");
+  const summary = $("desktop-collapse-summary");
+  const next = $("connection-next");
+  const pair = $("connection-pair");
+  const running = lifecycle === "running";
+  const ready = running && Boolean(info.mcpEndpoint);
+  const canPair = ready && info.authMode === "oauth";
+  const pending = canPair && info.pendingLinks > 0;
+  const provider = info?.prefs?.tunnelProvider === "tailscale" ? "Tailscale Funnel" : "Cloudflare";
+  const warning = info?.tunnelWarning || info?.startupError || "";
+  const connected = ready && info.connected;
+  const action = info?.tailscaleAction;
+  settings.textContent = t(editing ? "desktop.back" : "desktop.settings");
+  overview.hidden = editing;
+  $("desktop-bar-body").hidden = !editing;
+  $("desktop-endpoint").parentElement.hidden = !ready;
+  $("desktop-tunnel-warning").hidden = !editing || !warning || Boolean(action);
+  $("desktop-tailscale-note").hidden = state.desktopForm.mode !== "tunnel" ||
+    state.desktopForm.tunnelProvider !== "tailscale" || (!state.desktopFormDirty && !action && running);
+  summary.textContent = editing ? t("desktop.settingsTitle") : info?.mode === "serve" ? "Gemini Bridge" : provider;
+  summary.dataset.state = lifecycle === "error" ? "error" : connected ? "connected" : running ? "waiting" : lifecycle;
+
+  let title = label;
+  let detail = warning;
+  let target = "";
+  let button = "";
+  if (pending) {
+    title = t("desktop.pairRequest", { count: info.pendingLinks });
+    detail = t("desktop.codeHelp");
+  } else if (running && info.suggestTailscale && !ready) {
+    title = t("desktop.cfUnavailable");
+    detail = warning;
+    target = "switch-provider";
+    button = t("desktop.tryFunnel");
+  } else if (ready) {
+    title = t(connected ? "desktop.connected" : "desktop.geminiWaiting");
+    detail = warning || (connected ? new URL(info.mcpEndpoint).host : t("desktop.urlHelp"));
+    target = "desktop-copy-endpoint";
+    button = t("desktop.quickCopyTitle");
+  } else if (running && action) {
+    title = t(action === "install" ? "desktop.installFirst" : "desktop.authorizeFirst");
+    detail = action === "install" ? t("desktop.loginHelp") : warning;
+    target = "desktop-tailscale-open";
+    button = $(target).textContent;
+  } else if (running) {
+    title = t("desktop.waitTunnel");
+  } else if (info?.canControlService && ["stopped", "error"].includes(lifecycle)) {
+    target = "desktop-service-start";
+    button = t("desktop.start");
+  }
+  const heading = $("connection-heading");
+  const description = $("connection-description");
+  if (heading.textContent !== title) heading.textContent = title;
+  if (description.textContent !== detail) description.textContent = detail;
+  next.hidden = !target;
+  next.disabled = state.desktopServiceBusy;
+  next.dataset.target = target;
+  next.textContent = ready && next.dataset.copied ? t("desktop.copiedUrl") : button;
+  pair.hidden = !canPair || pending;
+  if (!canPair) pair.setAttribute("aria-expanded", "false");
+  $("desktop-pair-form").hidden = !pending && (!canPair || pair.getAttribute("aria-expanded") !== "true");
 }
 
 function renderAll() {
@@ -1246,6 +1346,345 @@ async function setupPreviewBar() {
   bar.hidden = false;
 }
 
+function setupServiceControls(refreshService = refreshAll) {
+  try {
+    state.desktopBarCollapsed = localStorage.getItem("gemini_bridge_desktop_bar_collapsed") === "1";
+  } catch {}
+
+  const toggleDesktopBar = () => {
+    state.desktopBarCollapsed = !state.desktopBarCollapsed;
+    try {
+      localStorage.setItem("gemini_bridge_desktop_bar_collapsed", state.desktopBarCollapsed ? "1" : "0");
+    } catch {}
+    renderDesktopBar();
+  };
+  $("desktop-bar-toggle")?.addEventListener("click", toggleDesktopBar);
+  $("desktop-bar-toggle-label")?.addEventListener("click", toggleDesktopBar);
+
+  let pinBusy = false;
+  $("pin-toggle")?.addEventListener("click", async () => {
+    if (pinBusy) return;
+    pinBusy = true;
+    const next = !state.alwaysOnTop;
+    try {
+      const res = await setAlwaysOnTop(next);
+      if (res?.ok !== false) {
+        state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? next);
+        renderDesktopBar();
+        showToast(state.alwaysOnTop ? t("desktop.pinEnabled") : t("desktop.pinDisabled"));
+      } else {
+        state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? state.alwaysOnTop);
+        renderDesktopBar();
+        showToast(res?.error || t("desktop.pinFailed"), "error");
+      }
+    } catch (err) {
+      showToast(err?.message || t("desktop.pinFailed"), "error");
+    } finally {
+      pinBusy = false;
+    }
+  });
+
+  const selectMode = (mode) => {
+    state.desktopForm.mode = mode;
+    state.desktopFormDirty = true;
+    renderDesktopBar();
+  };
+  $("desktop-mode-tunnel")?.addEventListener("click", () => selectMode("tunnel"));
+  $("desktop-mode-serve")?.addEventListener("click", () => selectMode("serve"));
+  $("desktop-provider")?.addEventListener("change", event => {
+    state.desktopForm.tunnelProvider = event.target.value;
+    state.desktopFormDirty = true;
+    renderDesktopBar();
+  });
+  $("desktop-tailscale-open")?.addEventListener("click", async () => {
+    if (!await openTailscale().catch(() => false)) showToast(t("desktop.funnelOpenFailed"), "error");
+  });
+
+  $("desktop-compat-auth")?.addEventListener("change", (event) => {
+    state.desktopForm.authMode = event.target.checked ? "secret-url" : "oauth";
+    state.desktopFormDirty = true;
+    renderDesktopBar();
+  });
+
+  for (const inputId of ["desktop-origin-input", "desktop-token-input", "desktop-port-input"]) {
+    $(inputId)?.addEventListener("input", () => {
+      state.desktopFormDirty = true;
+      renderDesktopBar();
+    });
+  }
+
+  $("desktop-service-start")?.addEventListener("click", async () => {
+    if (state.desktopServiceBusy) return;
+    const portText = ($("desktop-port-input")?.value ?? "").trim();
+    if (portText) {
+      const parsedPort = Number.parseInt(portText, 10);
+      if (!Number.isFinite(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+        showToast(t("desktop.portRangeError"), "error");
+        return;
+      }
+    }
+    state.desktopServiceBusy = true;
+    renderDesktopBar();
+    try {
+      const cfg = readDesktopFormConfig();
+      const isRunning = state.desktopInfo?.lifecycle === "running" || state.desktopInfo?.lifecycle === "starting";
+      const res = isRunning ? await restartDesktopService(cfg) : await startDesktopService(cfg);
+      if (res?.ok) {
+        state.desktopFormDirty = false;
+        showToast(isRunning ? t("desktop.restartingService") : t("desktop.startingServiceMode", { mode: cfg.mode }));
+        await refreshService(true);
+      } else {
+        showToast(res?.error || t("desktop.startServiceFailed"), "error");
+      }
+    } catch (err) {
+      showToast(err?.message || t("desktop.startServiceFailed"), "error");
+    } finally {
+      state.desktopServiceBusy = false;
+      renderDesktopBar();
+    }
+  });
+
+  $("desktop-service-stop")?.addEventListener("click", async () => {
+    if (state.desktopServiceBusy) return;
+    state.desktopServiceBusy = true;
+    renderDesktopBar();
+    try {
+      const res = await stopDesktopService();
+      if (res?.ok) {
+        showToast(t("desktop.serviceStopped"));
+        await refreshService(true);
+      } else {
+        showToast(res?.error || t("desktop.stopServiceFailed"), "error");
+      }
+    } catch (err) {
+      showToast(err?.message || t("desktop.stopServiceFailed"), "error");
+    } finally {
+      state.desktopServiceBusy = false;
+      renderDesktopBar();
+    }
+  });
+
+  $("desktop-rotate-secret")?.addEventListener("click", async () => {
+    if (state.desktopServiceBusy) return;
+    if (
+      typeof globalThis.confirm === "function" &&
+      !globalThis.confirm(t("desktop.rotateConfirm"))
+    ) {
+      return;
+    }
+    state.desktopServiceBusy = true;
+    renderDesktopBar();
+    try {
+      const res = await rotateSecretUrl();
+      if (res?.ok) {
+        showToast(res.message || t("desktop.rotateDone"));
+        await refreshService(true);
+      } else {
+        showToast(res?.error || t("desktop.rotateFailed"), "error");
+      }
+    } catch (err) {
+      showToast(err?.message || t("desktop.rotateFailed"), "error");
+    } finally {
+      state.desktopServiceBusy = false;
+      renderDesktopBar();
+    }
+  });
+
+  let copiedTimer;
+  const confirmCopy = message => {
+    const next = $("connection-next");
+    if (!$("connection-overview")?.hidden && next?.dataset.target === "desktop-copy-endpoint") {
+      next.dataset.copied = "true";
+      next.textContent = t("desktop.copiedUrl");
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        delete next.dataset.copied;
+        renderDesktopBar();
+      }, 2000);
+    } else {
+      showToast(message);
+    }
+  };
+  const copyEndpointUrl = async () => {
+    const endpoint = $("desktop-endpoint")?.textContent?.trim();
+    if (!endpoint || !endpoint.startsWith("http")) return;
+    const res = await copyDesktopText(endpoint);
+    if (res?.ok) {
+      confirmCopy(t("desktop.copiedUrlGuide"));
+    } else {
+      try {
+        await navigator.clipboard.writeText(endpoint);
+        confirmCopy(t("desktop.copiedUrl"));
+      } catch {
+        showToast(t("desktop.copyFailed"), "error");
+      }
+    }
+  };
+  $("desktop-copy-endpoint")?.addEventListener("click", copyEndpointUrl);
+  $("desktop-copy-trace")?.addEventListener("click", async () => {
+    const lines = state.desktopInfo?.diagnostics;
+    if (!lines?.length) return;
+    try {
+      const result = await copyDesktopText(lines.join("\n"));
+      if (!result?.ok) throw new Error();
+      showToast(t("desktop.traceCopied"));
+    } catch {
+      showToast(t("desktop.copyFailed"), "error");
+    }
+  });
+  $("desktop-quick-copy")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    copyEndpointUrl();
+  });
+
+  $("desktop-pair-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("desktop-pair-input");
+    const raw = input?.value?.trim() ?? "";
+    if (!raw) {
+      showToast(t("desktop.pairEmpty"), "error");
+      return;
+    }
+    const btn = $("desktop-pair-submit");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await approveLink(raw);
+      if (res?.ok) {
+        if (input) input.value = "";
+        $("connection-pair")?.setAttribute("aria-expanded", "false");
+        showToast(res.message || t("desktop.pairApproved"));
+        await refreshService(true);
+      } else {
+        showToast(res?.error || t("desktop.pairInvalid"), "error");
+      }
+    } catch (err) {
+      showToast(err?.message || t("desktop.pairFailed"), "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("desktop-add-folder")?.addEventListener("click", async () => {
+    const btn = $("desktop-add-folder");
+    if (btn) btn.disabled = true;
+    try {
+      let res = await pickFolderAndAdd();
+      if (res?.code === "drive_root_disabled" && res.path) {
+        if (state.dashboard?.driveRootsLocked) {
+          showToast(t("overlay.driveRootsLocked"), "error");
+          return;
+        }
+        if (!globalThis.confirm(t("overlay.driveRootsConfirmText"))) return;
+        if (!await handlers.onSetDriveRoots(true)) return;
+        res = await pickFolderAndAdd(res.path);
+      }
+      if (res?.cancelled) return;
+      if (res?.ok) {
+        showToast(t("desktop.folderAdded", { target: res.projectId || res.path }));
+        await refreshService(true);
+        setActiveTab("permissions");
+      } else {
+        showToast(res?.error || t("desktop.folderAddFailed"), "error");
+      }
+    } catch (err) {
+      showToast(err?.message || t("desktop.folderAddFailed"), "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("desktop-open-skill")?.addEventListener("click", async () => {
+    const res = await openSkillFolder();
+    if (!res?.ok) {
+      showToast(res?.error || t("desktop.openSkillFailed"), "error");
+    }
+  });
+
+  $("desktop-stop-call")?.addEventListener("click", async () => {
+    const callId = $("desktop-stop-call")?.dataset?.callId;
+    if (!callId) return;
+    try {
+      await stopCall(callId);
+      showToast(t("desktop.stopCallSent"));
+      await refreshService(false);
+    } catch (err) {
+      showToast(err?.message || t("desktop.stopCallFailed"), "error");
+    }
+  });
+
+  globalThis.__geminiBridgeDesktopFocusApprovals = () => {
+    state.approvalFilter = "pending";
+    setActiveTab("approvals");
+    refreshService(false, true);
+  };
+
+  globalThis.__geminiBridgeDesktopSyncPin = (pinned) => {
+    state.alwaysOnTop = Boolean(pinned);
+    renderDesktopBar();
+  };
+}
+
+// The taskbar reads only local service information. No project or approval polling.
+function serviceSection() {
+  const bar = $("desktop-bar");
+  const settings = $("connection-settings");
+  const pair = $("connection-pair");
+  settings.hidden = false;
+  $("desktop-bar-toggle").disabled = true;
+  $("connection-overview").append($("desktop-pair-form"));
+  settings.addEventListener("click", () => {
+    settings.setAttribute("aria-expanded", String(settings.getAttribute("aria-expanded") !== "true"));
+    renderDesktopBar();
+  });
+  pair.addEventListener("click", () => {
+    pair.setAttribute("aria-expanded", String(pair.getAttribute("aria-expanded") !== "true"));
+    renderDesktopBar();
+    if (!$("desktop-pair-form").hidden) $("desktop-pair-input").focus();
+  });
+  $("connection-next").addEventListener("click", async event => {
+    const target = event.currentTarget.dataset.target;
+    if (target !== "switch-provider") {
+      $(target)?.click();
+      return;
+    }
+    if (state.desktopServiceBusy || !state.desktopInfo?.suggestTailscale) return;
+    state.desktopServiceBusy = true;
+    renderDesktopBar();
+    try {
+      const result = await restartDesktopService({ tunnelProvider: "tailscale" });
+      if (!result?.ok) throw new Error(result?.error || t("desktop.startServiceFailed"));
+      state.desktopFormDirty = false;
+      await window.__bridgeRefresh?.();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      state.desktopServiceBusy = false;
+      renderDesktopBar();
+    }
+  });
+  bar.append($("desktop-tunnel-warning"), $("toast"));
+  applyDomI18n();
+  setupServiceControls(() => window.__bridgeRefresh?.());
+  const section = document.createElement("section");
+  section.className = "service-card";
+  section.append(bar);
+  document.body.append(section);
+  return {
+    section,
+    expand() {
+      state.desktopBarCollapsed = false;
+      settings.setAttribute("aria-expanded", "false");
+      pair.setAttribute("aria-expanded", "false");
+      renderDesktopBar();
+    },
+    update(info) {
+      state.desktopInfo = info;
+      syncDesktopFormFromInfo(info);
+      renderDesktopBar();
+    },
+  };
+}
+
 function setupControls() {
   let savedTheme = "auto";
   try {
@@ -1295,248 +1734,7 @@ function setupControls() {
   $("refresh-btn").addEventListener("click", () => refreshAll(false));
   $("pending-callout").addEventListener("click", () => setActiveTab("approvals", true));
 
-  if (IS_DESKTOP) {
-    try {
-      state.desktopBarCollapsed = localStorage.getItem("gemini_bridge_desktop_bar_collapsed") === "1";
-    } catch {}
-
-    const toggleDesktopBar = () => {
-      state.desktopBarCollapsed = !state.desktopBarCollapsed;
-      try {
-        localStorage.setItem("gemini_bridge_desktop_bar_collapsed", state.desktopBarCollapsed ? "1" : "0");
-      } catch {}
-      renderDesktopBar();
-    };
-    $("desktop-bar-toggle")?.addEventListener("click", toggleDesktopBar);
-    $("desktop-bar-toggle-label")?.addEventListener("click", toggleDesktopBar);
-
-    let pinBusy = false;
-    $("pin-toggle")?.addEventListener("click", async () => {
-      if (pinBusy) return;
-      pinBusy = true;
-      const next = !state.alwaysOnTop;
-      try {
-        const res = await setAlwaysOnTop(next);
-        if (res?.ok !== false) {
-          state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? next);
-          renderDesktopBar();
-          showToast(state.alwaysOnTop ? t("desktop.pinEnabled") : t("desktop.pinDisabled"));
-        } else {
-          state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? state.alwaysOnTop);
-          renderDesktopBar();
-          showToast(res?.error || t("desktop.pinFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.pinFailed"), "error");
-      } finally {
-        pinBusy = false;
-      }
-    });
-
-    const selectMode = (mode) => {
-      state.desktopForm.mode = mode;
-      state.desktopFormDirty = true;
-      renderDesktopBar();
-    };
-    $("desktop-mode-tunnel")?.addEventListener("click", () => selectMode("tunnel"));
-    $("desktop-mode-serve")?.addEventListener("click", () => selectMode("serve"));
-
-    $("desktop-compat-auth")?.addEventListener("change", (event) => {
-      state.desktopForm.authMode = event.target.checked ? "secret-url" : "oauth";
-      state.desktopFormDirty = true;
-      renderDesktopBar();
-    });
-
-    for (const inputId of ["desktop-origin-input", "desktop-token-input", "desktop-port-input"]) {
-      $(inputId)?.addEventListener("input", () => {
-        state.desktopFormDirty = true;
-        renderDesktopBar();
-      });
-    }
-
-    $("desktop-service-start")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      const portText = ($("desktop-port-input")?.value ?? "").trim();
-      if (portText) {
-        const parsedPort = Number.parseInt(portText, 10);
-        if (!Number.isFinite(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
-          showToast(t("desktop.portRangeError"), "error");
-          return;
-        }
-      }
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const cfg = readDesktopFormConfig();
-        const isRunning = state.desktopInfo?.lifecycle === "running" || state.desktopInfo?.lifecycle === "starting";
-        const res = isRunning ? await restartDesktopService(cfg) : await startDesktopService(cfg);
-        if (res?.ok) {
-          state.desktopFormDirty = false;
-          showToast(isRunning ? t("desktop.restartingService") : t("desktop.startingServiceMode", { mode: cfg.mode }));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.startServiceFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.startServiceFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    $("desktop-service-stop")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const res = await stopDesktopService();
-        if (res?.ok) {
-          showToast(t("desktop.serviceStopped"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.stopServiceFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.stopServiceFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    $("desktop-rotate-secret")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      if (
-        typeof globalThis.confirm === "function" &&
-        !globalThis.confirm(t("desktop.rotateConfirm"))
-      ) {
-        return;
-      }
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const res = await rotateSecretUrl();
-        if (res?.ok) {
-          showToast(res.message || t("desktop.rotateDone"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.rotateFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.rotateFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    const copyEndpointUrl = async () => {
-      const endpoint = $("desktop-endpoint")?.textContent?.trim();
-      if (!endpoint || !endpoint.startsWith("http")) return;
-      const res = await copyDesktopText(endpoint);
-      if (res?.ok) {
-        showToast(t("desktop.copiedUrlGuide"));
-      } else {
-        try {
-          await navigator.clipboard.writeText(endpoint);
-          showToast(t("desktop.copiedUrl"));
-        } catch {
-          showToast(t("desktop.copyFailed"), "error");
-        }
-      }
-    };
-    $("desktop-copy-endpoint")?.addEventListener("click", copyEndpointUrl);
-    $("desktop-quick-copy")?.addEventListener("click", (event) => {
-      event.stopPropagation();
-      copyEndpointUrl();
-    });
-
-    $("desktop-pair-form")?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const input = $("desktop-pair-input");
-      const raw = input?.value?.trim() ?? "";
-      if (!raw) {
-        showToast(t("desktop.pairEmpty"), "error");
-        return;
-      }
-      const btn = $("desktop-pair-submit");
-      if (btn) btn.disabled = true;
-      try {
-        const res = await approveLink(raw);
-        if (res?.ok) {
-          if (input) input.value = "";
-          showToast(res.message || t("desktop.pairApproved"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.pairInvalid"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.pairFailed"), "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
-
-    $("desktop-add-folder")?.addEventListener("click", async () => {
-      const btn = $("desktop-add-folder");
-      if (btn) btn.disabled = true;
-      try {
-        let res = await pickFolderAndAdd();
-        if (res?.code === "drive_root_disabled" && res.path) {
-          if (state.dashboard?.driveRootsLocked) {
-            showToast(t("overlay.driveRootsLocked"), "error");
-            return;
-          }
-          if (!globalThis.confirm(t("overlay.driveRootsConfirmText"))) return;
-          if (!await handlers.onSetDriveRoots(true)) return;
-          res = await pickFolderAndAdd(res.path);
-        }
-        if (res?.cancelled) return;
-        if (res?.ok) {
-          showToast(t("desktop.folderAdded", { target: res.projectId || res.path }));
-          await refreshAll(true);
-          setActiveTab("permissions");
-        } else {
-          showToast(res?.error || t("desktop.folderAddFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.folderAddFailed"), "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
-
-    $("desktop-open-skill")?.addEventListener("click", async () => {
-      const res = await openSkillFolder();
-      if (!res?.ok) {
-        showToast(res?.error || t("desktop.openSkillFailed"), "error");
-      }
-    });
-
-    $("desktop-stop-call")?.addEventListener("click", async () => {
-      const callId = $("desktop-stop-call")?.dataset?.callId;
-      if (!callId) return;
-      try {
-        await stopCall(callId);
-        showToast(t("desktop.stopCallSent"));
-        await refreshAll(false);
-      } catch (err) {
-        showToast(err?.message || t("desktop.stopCallFailed"), "error");
-      }
-    });
-
-    globalThis.__geminiBridgeDesktopFocusApprovals = () => {
-      state.approvalFilter = "pending";
-      setActiveTab("approvals");
-      refreshAll(false, true);
-    };
-
-    globalThis.__geminiBridgeDesktopSyncPin = (pinned) => {
-      state.alwaysOnTop = Boolean(pinned);
-      renderDesktopBar();
-    };
-  }
+  if (IS_DESKTOP) setupServiceControls();
 
   for (const name of TABS) {
     const btn = $(`tab-${name}`);
@@ -1574,9 +1772,20 @@ function setupControls() {
   });
 }
 
-setupControls();
-setupPreviewBar().then(() => {
-  startCountdownTicker();
-  startLiveSync();
-  refreshAll(true);
-});
+function startPanel() {
+  setupControls();
+  setupPreviewBar().then(() => {
+    startCountdownTicker();
+    startLiveSync();
+    refreshAll(true);
+  });
+}
+
+if (IS_DESKTOP && new URLSearchParams(location.search).get("toolbar") === "1") {
+  document.documentElement.dataset.drawer = "toolbar";
+  import("./desktop_drawer.js").then(({ mountToolbar }) => mountToolbar());
+} else if (IS_DESKTOP && new URLSearchParams(location.search).get("drawer") === "1") {
+  import("./desktop_drawer.js").then(({ mountDrawer }) => mountDrawer(serviceSection()));
+} else {
+  startPanel();
+}
