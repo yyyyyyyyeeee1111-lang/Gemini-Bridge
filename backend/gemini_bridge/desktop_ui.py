@@ -302,19 +302,28 @@ def _health_ready(base, *, local=False):
     # Never send the private MCP path, owner nonce or a real tool request.
     import httpx
 
-    try:
-        with httpx.stream("GET", base + "/healthz", timeout=5 if local else 12, trust_env=not local,
-                          follow_redirects=False, headers={"Cache-Control": "no-cache"}) as response:
-            if response.status_code != 200:
-                return False
-            body = bytearray()
-            for chunk in response.iter_bytes():
-                body.extend(chunk)
-                if len(body) > 16:
-                    return False
-            return body.strip() == b"ready"
-    except (httpx.HTTPError, OSError, ValueError):
-        return False
+    # The public tunnel is reachable directly; never let a system/env proxy
+    # decide the probe result. A single slow handshake is retried once before
+    # the watchdog counts a failure, so one network blip does not tear down
+    # and restart the tunnel.
+    attempts = 1 if local else 2
+    for attempt in range(attempts):
+        try:
+            with httpx.stream("GET", base + "/healthz", timeout=5 if local else 15, trust_env=False,
+                              follow_redirects=False, headers={"Cache-Control": "no-cache"}) as response:
+                if response.status_code == 200:
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        body.extend(chunk)
+                        if len(body) > 16:
+                            break
+                    if len(body) <= 16 and body.strip() == b"ready":
+                        return True
+        except (httpx.HTTPError, OSError, ValueError):
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(2)
+    return False
 
 
 def _monitor_tunnel(done, origin, port, report):
