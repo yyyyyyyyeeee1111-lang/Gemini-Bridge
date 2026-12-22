@@ -26,9 +26,13 @@ def ensure_single():
     try:
         pid = int(open(PIDFILE, encoding="utf-8").read().strip())
         if pid and pid != os.getpid():
-            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if h:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k32.CloseHandle(h)
                 sys.exit(0)
     except Exception:
         pass
@@ -99,9 +103,10 @@ def today_stats(history, key):
     ]
     if not arr:
         return None
-    peak = max((h[key][0] or 0) for h in arr)
-    first_w, last_w = arr[0][key][1], arr[-1][key][1]
-    delta = (last_w - first_w) if (first_w is not None and last_w is not None) else None
+    cur_vals = [h[key][0] for h in arr if h[key][0] is not None]
+    wk_vals = [h[key][1] for h in arr if h[key][1] is not None]
+    peak = max(cur_vals) if cur_vals else None
+    delta = (wk_vals[-1] - wk_vals[0]) if wk_vals else None
     return peak, delta
 
 

@@ -87,6 +87,9 @@ async function readUsage(port) {
       text = r?.result?.value || "";
       if (/已使用\s*\d+\s*%|已达到.*上限|已达.*上限|limit reached/i.test(text)) break;
     }
+    if (!/已使用\s*\d+\s*%|已达到.*上限|已达.*上限|用量已达上限|已达到用量限额|达到用量上限|limit reached|reached your limit/i.test(text)) {
+      throw new Error("用量页未解析到用量（可能未登录或页面未加载）");
+    }
     return text;
   } finally {
     try { await wsCall(bws, "Target.closeTarget", { targetId }); } catch {}
@@ -118,9 +121,10 @@ function parseUsage(text) {
     if (d.getTime() <= now.getTime()) d.setFullYear(d.getFullYear() + 1);
     weeklyResetAt = d.getTime();
   }
+  const weeklyResetMin = weeklyResetAt != null ? Math.round((weeklyResetAt - Date.now()) / 60000) : null;
   const limitHit = /已达到.*上限|已达.*上限|用量已达上限|已达到用量限额|达到用量上限|limit reached|reached your limit/i.test(String(text || ""));
   const exhausted = limitHit || (current != null && current >= USED_EXHAUSTED) || (weekly != null && weekly >= WEEKLY_EXHAUSTED);
-  return { current, weekly, resetMin, resetAt, weeklyResetAt, limitHit, exhausted };
+  return { current, weekly, resetMin, resetAt, weeklyResetAt, weeklyResetMin, limitHit, exhausted };
 }
 
 async function checkOnce(state) {
@@ -137,24 +141,31 @@ async function checkOnce(state) {
     if (out.tina && out.tina.exhausted) {
       out.action = "both-exhausted";
       log("tiny 与 tina 都到上限，暂无可切换账号");
-    } else if (out.tiny.resetMin != null && out.tiny.resetMin <= RESET_GRACE_MIN) {
-      out.action = "wait-reset";
-      log(`tiny 到上限，但约 ${out.tiny.resetMin} 分钟后重置，先不切换`);
-    } else if (tinaUp) {
-      out.action = "tina-already-open";
-      log("tiny 到上限，tina 已在运行");
-    } else if (state.switchedAt && now - state.switchedAt < SWITCH_COOLDOWN_MS) {
-      out.action = "cooldown";
-      log("tiny 到上限，刚切换过，跳过重复拉起");
     } else {
-      out.action = "launched-tina";
-      state.switchedAt = now;
-      log("tiny 额度用完 → 拉起 Tina 浏览器窗口");
-      try {
-        spawn("cmd.exe", ["/c", "start", "", TINA_LAUNCHER], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-      } catch (e) {
-        log("拉起 Tina 失败: " + (e.message || e));
-        out.action = "launch-failed";
+      // 周限额触顶时看周重置倒计时，否则看 5h 重置倒计时
+      const weeklyHit = out.tiny.weekly != null && out.tiny.weekly >= WEEKLY_EXHAUSTED;
+      const waitMin = weeklyHit ? out.tiny.weeklyResetMin : out.tiny.resetMin;
+      if (waitMin != null && waitMin <= RESET_GRACE_MIN) {
+        out.action = "wait-reset";
+        log(`tiny 到上限，但约 ${waitMin} 分钟后重置，先不切换`);
+      } else if (tinaUp) {
+        out.action = "tina-already-open";
+        log("tiny 到上限，tina 已在运行");
+      } else if (state.switchedAt && now - state.switchedAt < SWITCH_COOLDOWN_MS) {
+        out.action = "cooldown";
+        log("tiny 到上限，刚切换过，跳过重复拉起");
+      } else {
+        out.action = "launched-tina";
+        log("tiny 额度用完 → 拉起 Tina 浏览器窗口");
+        try {
+          const child = spawn("cmd.exe", ["/c", "start", "", TINA_LAUNCHER], { detached: true, stdio: "ignore", windowsHide: true });
+          child.on("error", (e) => log("拉起 Tina 子进程错误: " + (e.message || e)));
+          child.unref();
+          state.switchedAt = now;
+        } catch (e) {
+          log("拉起 Tina 失败: " + (e.message || e));
+          out.action = "launch-failed";
+        }
       }
     }
   } else if (out.tina && out.tina.exhausted) {
@@ -178,12 +189,18 @@ async function checkOnce(state) {
       tina: out.tina ? [out.tina.current, out.tina.weekly] : null,
     };
     fs.appendFileSync(HISTORY_FILE, JSON.stringify(rec) + "\n");
+    try {
+      if (fs.statSync(HISTORY_FILE).size > 10 * 1024 * 1024) {
+        const keep = fs.readFileSync(HISTORY_FILE, "utf8").trim().split("\n").slice(-50000);
+        fs.writeFileSync(HISTORY_FILE, keep.join("\n") + "\n");
+      }
+    } catch {}
     const hist = Array.isArray(state.history) ? state.history : [];
     hist.push(rec);
     const cutoff = now - 24 * 3600 * 1000;
     state.history = hist.filter((h) => h.t >= cutoff).slice(-300);
   } catch {}
-  try { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); } catch {}
+  saveStateAtomic(state);
   try { await renderDashboard(state); } catch (e) { log("看板生成失败: " + (e.message || e)); }
   return out;
 }
@@ -236,10 +253,10 @@ function todayStats(state, key) {
   const ms = midnight.getTime();
   const hist = (state.history || []).filter((h) => h.t >= ms && Array.isArray(h[key]));
   if (!hist.length) return null;
-  const peak = Math.max(...hist.map((h) => h[key][0] ?? 0));
-  const firstW = hist[0][key][1];
-  const lastW = hist[hist.length - 1][key][1];
-  const weeklyDelta = firstW != null && lastW != null ? lastW - firstW : null;
+  const curVals = hist.map((h) => h[key][0]).filter((v) => v != null);
+  const peak = curVals.length ? Math.max(...curVals) : null;
+  const wkVals = hist.map((h) => h[key][1]).filter((v) => v != null);
+  const weeklyDelta = wkVals.length ? wkVals[wkVals.length - 1] - wkVals[0] : null;
   return { peak, weeklyDelta };
 }
 
@@ -315,7 +332,7 @@ async function renderDashboard(state) {
     tina: await portUp(TINA_PORT),
   };
   state.health = health;
-  try { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); } catch {}
+  saveStateAtomic(state);
   const db = readDbStats();
   let logTail = [];
   try { logTail = fs.readFileSync(LOG_FILE, "utf8").trim().split("\n").slice(-10); } catch {}
@@ -439,16 +456,27 @@ function alreadyRunning() {
 
 const once = process.argv.includes("--once");
 if (!once && alreadyRunning()) process.exit(0);
-try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch {}
-let state = {};
-try { state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch {}
+if (!once) { try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch {} }
+
+function loadStateFromDisk() {
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch { return {}; }
+}
+function saveStateAtomic(st) {
+  try {
+    const tmp = STATE_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(st, null, 2));
+    fs.renameSync(tmp, STATE_FILE);
+  } catch {}
+}
 
 if (once) {
-  const out = await checkOnce(state);
+  const out = await checkOnce(loadStateFromDisk());
   console.log(JSON.stringify(out, null, 2));
 } else {
   log(`额度监控启动（pid ${process.pid}，每 ${INTERVAL_MS / 60000} 分钟检查一次）`);
   for (;;) {
+    // 每轮从磁盘重读状态：避免覆盖 --once（托盘「立即检查」）写入的 history / switchedAt
+    const state = loadStateFromDisk();
     try { await checkOnce(state); } catch (e) { log("检查异常: " + (e.message || e)); }
     await sleep(INTERVAL_MS);
   }
