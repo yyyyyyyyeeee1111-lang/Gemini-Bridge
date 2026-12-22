@@ -159,7 +159,13 @@ async function checkOnce(state) {
         log("tiny 额度用完 → 拉起 Tina 浏览器窗口");
         try {
           const child = spawn("cmd.exe", ["/c", "start", "", TINA_LAUNCHER], { detached: true, stdio: "ignore", windowsHide: true });
-          child.on("error", (e) => log("拉起 Tina 子进程错误: " + (e.message || e)));
+          child.on("error", (e) => {
+            log("拉起 Tina 子进程错误: " + (e.message || e));
+            try {
+              const s = loadStateFromDisk();
+              if (s.switchedAt === now) { s.switchedAt = 0; saveStateAtomic(s); }
+            } catch {}
+          });
           child.unref();
           state.switchedAt = now;
         } catch (e) {
@@ -192,7 +198,9 @@ async function checkOnce(state) {
     try {
       if (fs.statSync(HISTORY_FILE).size > 10 * 1024 * 1024) {
         const keep = fs.readFileSync(HISTORY_FILE, "utf8").trim().split("\n").slice(-50000);
-        fs.writeFileSync(HISTORY_FILE, keep.join("\n") + "\n");
+        const htmp = HISTORY_FILE + "." + process.pid + ".tmp";
+        fs.writeFileSync(htmp, keep.join("\n") + "\n");
+        fs.renameSync(htmp, HISTORY_FILE);
       }
     } catch {}
     const hist = Array.isArray(state.history) ? state.history : [];
@@ -463,7 +471,7 @@ function loadStateFromDisk() {
 }
 function saveStateAtomic(st) {
   try {
-    const tmp = STATE_FILE + ".tmp";
+    const tmp = STATE_FILE + "." + process.pid + ".tmp";
     fs.writeFileSync(tmp, JSON.stringify(st, null, 2));
     fs.renameSync(tmp, STATE_FILE);
   } catch {}
